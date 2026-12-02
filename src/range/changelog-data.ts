@@ -559,6 +559,10 @@ export const latestChanges = {
       'A wall made of several collision pieces now counts as one wall with one thickness, and two thin walls close together keep the air between them.',
       'Grenade-only clip brushes no longer stop bullets or players, as in CS2. Ancient waits for its bullet surfaces before a round starts.',
     ]},
+    {id: 'redline-bullet-collision', title: 'aim_redline: bullets meet the real surfaces too', items: [
+      'Aim Botz and Deathmatch on aim_redline now use the same fix as Ancient: shots past corners fly clear instead of hitting an invisible edge, and a wall counts as one thickness.',
+      'Also corrected a fault in Ancient\'s new bullet surfaces that could have put a few stray triangles in the wrong place.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

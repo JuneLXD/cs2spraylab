@@ -15,9 +15,10 @@ export type WorkshopData = {name: string; voxel: number; origin: [number, number
 export const workshopMaps = {
   // The T spawns look at a wall of crates. From the north end you see down the whole hall: floor, crates and catwalk.
   aim_redline: {credits: 'BOT Reed', model: '/maps/aim_redline.glb?v=lighting-3', aimBotz: {x: 11, z: -28, yaw: Math.PI},
+    shots: '/maps/aim_redline.shots.bin?v=1',
     load: () => import('./maps/aim_redline.json')},
   // Valve's Ancient from the installed game (tools/import-map.mjs with --voxel .2 --headroom 16 --below 8), for Blitz.
-  de_ancient: {credits: 'Valve', model: '/maps/de_ancient.glb?v=2', aimBotz: undefined, shots: '/maps/de_ancient.shots.bin?v=1',
+  de_ancient: {credits: 'Valve', model: '/maps/de_ancient.glb?v=2', aimBotz: undefined, shots: '/maps/de_ancient.shots.bin?v=2',
     load: () => import('./maps/de_ancient.json')},
 } as const;
 export type WorkshopMapId = keyof typeof workshopMaps;

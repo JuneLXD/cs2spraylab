@@ -31,7 +31,7 @@ const material = name => 1 + mapMaterials.indexOf(/glass/.test(name) ? 'glass' :
  * neither players nor bullets), CLIP stops movement only, otherwise its surface material. */
 export function physicsCollisionLabel(name, extras = {}) {
   const flags = extras.InteractAs ?? [];
-  if (flags.length && !flags.some(flag => ['solid', 'window', 'playerclip', 'npcclip', 'passbullets'].includes(flag))) {
+  if (flags.length && !flags.some(flag => ['solid', 'sky', 'window', 'playerclip', 'npcclip', 'passbullets'].includes(flag))) {
     if (flags.every(flag => ['csgo_grenadeclip', 'blocklight', 'blocksound'].includes(flag))) return 0;
     throw new Error(`Unsupported physics interaction: ${flags.join(', ')}`);
   }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {NodeIO} from '@gltf-transform/core';
 import {mapMaterials, physicsCollisionLabel} from './map-collision.mjs';
+import {clipTriangle} from './refine-map-collision.mjs';
 
 const CLIP = mapMaterials.length + 1;
 export const SHOT_MESH_MAGIC = 0x4d53_4c53; // 'SLSM'
@@ -21,7 +22,7 @@ export async function buildShotMesh(physics, collision, margin = 2) {
   const step = Math.fround(Math.max(...max.map((v, a) => v - min[a])) / 65000);
   const vertices = new Map(), coords = [], indices = [];
   const vertex = p => {
-    const q = p.map((v, a) => Math.round((v - min[a]) / step));
+    const q = p.map((v, a) => Math.min(65535, Math.max(0, Math.round((v - min[a]) / step))));
     const key = q[0] + q[1] * 65536 + q[2] * 4294967296;
     let id = vertices.get(key);
     if (id === undefined) {id = coords.length / 3; vertices.set(key, id); coords.push(...q);}
@@ -40,9 +41,13 @@ export async function buildShotMesh(physics, collision, margin = 2) {
         if (!label || label === CLIP) {dropped++; continue;}
         const points = [0, 1, 2].map(k => world(index ? index.getScalar(i + k) : i + k));
         if ([0, 1, 2].some(a => Math.max(...points.map(p => p[a])) < min[a] || Math.min(...points.map(p => p[a])) > max[a])) {outside++; continue;}
-        const ids = points.map(vertex);
-        if (ids[0] === ids[1] || ids[1] === ids[2] || ids[0] === ids[2]) {outside++; continue;}
-        indices.push(...ids); kept++;
+        // Triangles crossing the bounds (sky and outer shells) are clipped to them, so every vertex quantises in range.
+        const inside = points.every(p => p.every((v, a) => v >= min[a] && v <= max[a]));
+        for (const triangle of inside ? [points] : clipTriangle(points, min, max)) {
+          const ids = triangle.map(vertex);
+          if (ids[0] === ids[1] || ids[1] === ids[2] || ids[0] === ids[2]) {outside++; continue;}
+          indices.push(...ids); kept++;
+        }
       }
     }
   }
