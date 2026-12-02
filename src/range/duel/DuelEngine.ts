@@ -287,7 +287,7 @@ export class DuelEngine {
     this.bindInput();
     this.observer = new ResizeObserver(() => this.resize()); this.observer.observe(host);
     this.resize();
-    void this.renderer.compileAsync?.(this.effects, this.camera, this.scene).catch(() => {});
+    this.renderer.compile?.(this.effects, this.camera, this.scene);
     void this.loadTarget(); void this.loadViewModel(loadoutWeapon(settings));
     this.report();
     this.frame = requestAnimationFrame(time => this.tick(time));
@@ -520,7 +520,7 @@ export class DuelEngine {
       this.agentInstance = instance;
       this.targetScene = scene; this.targetClips = animations;
       this.rebuildActors();
-      void this.renderer.compileAsync?.(this.actors, this.camera, this.scene).catch(() => {});
+      this.renderer.compile?.(this.actors, this.camera, this.scene);
       if (oldInstance) oldInstance.dispose(); else if (oldScene) disposeResources([oldScene]);
       this.loadWorldWeapons();
       try {
