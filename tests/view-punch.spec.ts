@@ -153,7 +153,7 @@ for (const mode of ['duel', 'guided'] as const) {
       recovery.predict = () => ({pitch: -sequence.punch[0], yaw: -sequence.punch[1]});
       if (mode === 'duel') actor.punch.predict = () => ({pitch: 0, yaw: 0, roll: -sequence.punch[2]});
       actor.viewPunch.sample = () => ({pitch: 0, yaw: 0});
-      e.sim.accumulator = 0; e.kick = 0; e.viewAir.reset();
+      e.sim.accumulator = 0; e.kick = 0; e.viewMotion.reset();
       if (mode === 'duel') { e.paused = false; e.sim.phase = 'fighting'; }
       else e.sim.active = true;
       actor.velocity.x = actor.velocity.z = 0;
@@ -169,13 +169,13 @@ for (const mode of ['duel', 'guided'] as const) {
         const actualWorld = model.position.clone().sub(offset).applyQuaternion(e.camera.quaternion);
         const sourceQuaternion = ([x, y, z, w]: number[]) => e.camera.quaternion.clone().set(-y, z, -x, w).normalize();
         const expected = sourceQuaternion(sequence.cameraQuaternion).invert().multiply(sourceQuaternion(row.modelQuaternion));
-        samples.push({air: e.viewAir.amount, world: actualWorld.toArray(), camera: e.camera.quaternion.toArray(),
+        samples.push({air: e.viewMotion.amount, world: actualWorld.toArray(), camera: e.camera.quaternion.toArray(),
           modelErrorDegrees: model.quaternion.angleTo(expected) / radians});
       }
       const savedReady = e.pacer.ready;
       actor.grounded = false; e.pacer.ready = () => false;
       e.tick(timestamp + 1); cancelAnimationFrame(e.frame);
-      const skippedAmount = e.viewAir.amount; e.pacer.ready = savedReady;
+      const skippedAmount = e.viewMotion.amount; e.pacer.ready = savedReady;
       return {samples, skippedAmount};
     }, {mode, sequence: airSequence});
     for (let i = 0; i < airResult.samples.length; i++) {
@@ -187,6 +187,41 @@ for (const mode of ['duel', 'guided'] as const) {
       if (i) expect(actual.camera).toEqual(airResult.samples[0].camera);
     }
     expect(airResult.skippedAmount).toBe(0);
+    // Velocity bob (client 2000930): the engine feeds the player's velocity, body yaw,
+    // weapon max speed and frame time; running forward moves the weapon, stopping settles it.
+    const bob = await page.evaluate(({mode}) => {
+      const e = (window as any).punchEngine, actor = mode === 'duel' ? e.sim.actors[0] : e.sim;
+      const frames: any[] = [], original = e.viewMotion.apply.bind(e.viewMotion);
+      e.viewMotion.apply = (model: any, view: any, grounded: boolean, frame: any) => {
+        frames.push({grounded, ...frame, velocity: {...frame.velocity}, actorYaw: actor.yaw,
+          actorVelocity: {x: actor.velocity.x, y: actor.verticalVelocity ?? 0, z: actor.velocity.z}});
+        return original(model, view, grounded, frame);
+      };
+      e.viewMotion.reset(); actor.grounded = true; actor.verticalVelocity = 0; actor.yaw = .6; actor.pitch = 0;
+      const speed = 215 * .0254;
+      let timestamp = Math.max(e.last ?? e.previous, performance.now()) + 100, peak = 0;
+      for (let i = 0; i < 60; i++) {
+        actor.velocity.x = -Math.sin(.6) * speed; actor.velocity.z = -Math.cos(.6) * speed;
+        timestamp += 1000 / 60; e.tick(timestamp); cancelAnimationFrame(e.frame);
+        peak = Math.max(peak, Math.hypot(...e.viewMotion.bob));
+      }
+      const running = [...e.viewMotion.bob];
+      e.viewMotion.apply = original;
+      return {frames: frames.slice(-3), peak, running, cycle: e.viewMotion.cycle,
+        weapon: (mode === 'duel' ? e.sim.actors[0].weapon.actions : e.sim.actions).stats.speed};
+    }, {mode});
+    for (const frame of bob.frames) {
+      expect(frame.bodyYaw).toBe(frame.actorYaw);
+      // Trainer metres/second, along the direction the player faces (snapshots may lag a tick).
+      const horizontal = Math.hypot(frame.velocity.x, frame.velocity.z);
+      expect(horizontal).toBeGreaterThan(100 * .0254); expect(horizontal).toBeLessThanOrEqual(215 * .0254 + 1e-9);
+      expect(Math.abs(Math.atan2(-frame.velocity.x, -frame.velocity.z) - .6)).toBeLessThan(1e-6);
+      expect(frame.maxSpeed).toBe(bob.weapon);
+      expect(frame.dt).toBeGreaterThan(0); expect(frame.dt).toBeLessThan(.05);
+      expect(frame.zoomed).toBe(false);
+    }
+    expect(bob.cycle).toBeGreaterThan(1);
+    expect(bob.peak).toBeGreaterThan(.5);
     expect(errors).toEqual([]);
   });
 }

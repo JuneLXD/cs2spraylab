@@ -526,6 +526,11 @@ export const latestChanges = {
       'Imported maps skip unused scene-light shader work on baked static surfaces, actor shadows render in a single batched draw call, and solid-ray occlusion checks use a single-pass grid with early exit.',
       'In-game HUD updates only re-render when displayed values change, and Range, Pop and scoped views skip redundant scene passes, matrix walks and DOM style writes.',
     ]},
+    {id: 'native-weapon-bob', title: 'Weapon bob while moving, ported from CS2', items: [
+      'Your weapon now moves the way CS2\'s does while you walk, run, strafe and jump. It eases back and down as you speed up, swings with your stride and leans into strafes. It settles when you stop.',
+      'It replaces the old 2 mm wobble. The port reproduces CS2\'s own code exactly on 1,184 test frames, including slower, smaller bob while scoped.',
+      'The camera, crosshair and bullets are unchanged; only the weapon model moves. Glock and FAMAS burst-mode weapon motion and turning sway are not ported yet.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

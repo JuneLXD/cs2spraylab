@@ -1,0 +1,151 @@
+import {Euler, Quaternion, Vector3} from 'three';
+import {DEG, UNIT} from './actor-physics';
+import {applyViewmodelRecoil, type recoilView} from './view-recoil';
+
+const f = Math.fround;
+const AIR_STEP = f(.1), AIR_PITCH = f(.2), AIR_DROP = f(.4), PITCH_LIMIT = f(89.999);
+const ALPHA_TIME = f(.03), ALPHA_LONG = f(.8), CYCLE_TIME = f(.32), CYCLE_TIME_ZOOMED = f(.65), ZOOMED_AMPLITUDE = f(.8);
+const PI = f(Math.PI), RADIANS = f(Math.PI / 180);
+const TINY = f(1e-17), HUGE = f(1e17);
+
+export type SourceVector = [number, number, number];
+/** Source angles in degrees: pitch (positive down), yaw, roll. */
+export type SourceAngles = [number, number, number];
+export type BobState = {air: number; cycle: number; smooth: [number, number, number, number]; bob: SourceVector};
+export type BobFrame = {
+  /** FL_ONGROUND. */
+  grounded?: boolean;
+  /** Evaluated velocity, Source units/s in Source world axes (x forward at yaw 0, y left, z up). */
+  velocity: SourceVector;
+  /** Player body yaw in Source degrees (the scene node's absolute rotation about z). */
+  bodyYaw: number;
+  /** m_flMaxSpeed for the current weapon mode, Source units/s. */
+  maxSpeed: number;
+  /** Seconds since the previous HUD update. */
+  dt: number;
+  /** Scoped weapon at a zoom level above 0: slower, smaller bob. */
+  zoomed: boolean;
+};
+
+const sincos = (degrees: number) => {
+  const x = f(degrees * RADIANS);
+  return [f(Math.sin(x)), f(Math.cos(x))] as const;
+};
+
+/** libclient AngleVectors (2000930, 0x23b4580): forward, the second (left-pointing) axis, up. */
+export function sourceAngleVectors([pitch, yaw, roll]: SourceAngles) {
+  const [sp, cp] = sincos(pitch), [sy, cy] = sincos(yaw), [sr, cr] = sincos(roll);
+  const spsr = f(sp * sr), spcr = f(sp * cr);
+  return {
+    forward: [f(cy * cp), f(sy * cp), -sp] as SourceVector,
+    side: [f(f(-sy * cr) + f(cy * spsr)), f(f(cr * cy) + f(sy * spsr)), f(sr * cp)] as SourceVector,
+    up: [f(f(cy * spcr) + f(sr * sy)), f(f(sy * spcr) + f(-sr * cy)), f(cr * cp)] as SourceVector,
+  };
+}
+
+/** Rotate a world vector into the body frame: native conjugate-quaternion rotation in float32. */
+function bodyLocal(v: SourceVector, bodyYaw: number): SourceVector {
+  const half = bodyYaw * Math.PI / 360;
+  let qx = -0, qy = -0, qz = -f(Math.sin(half)), qw = f(Math.cos(half));
+  const length = f(Math.sqrt(f(f(f(qx * qx) + f(qy * qy)) + f(f(qz * qz) + f(qw * qw)))));
+  if (length === 0) {qx = qy = qz = 0; qw = 1;}
+  else {qx = f(qx / length); qy = f(qy / length); qz = f(qz / length); qw = f(qw / length);}
+  const [vx, vy, vz] = v;
+  const t0 = f(2 * f(f(vz * qy) - f(vy * qz))), t1 = f(2 * f(f(vx * qz) - f(vz * qx))), t2 = f(2 * f(f(vy * qx) - f(vx * qy)));
+  const c0 = f(f(t2 * qy) - f(t1 * qz)), c1 = f(f(t0 * qz) - f(t2 * qx)), c2 = f(f(t1 * qx) - f(t0 * qy));
+  return [f(f(f(qw * t0) + vx) + c0), f(f(f(qw * t1) + vy) + c1), f(f(f(qw * t2) + vz) + c2)];
+}
+
+const toward = (value: number, target: number, alpha: number) => f(f(f(target - value) * alpha) + value);
+
+/**
+ * Native HUD weapon motion (client 2000930, 0x1fa68cb..0x1fa6f9c): the air
+ * state, then velocity bob. It advances once per displayed HUD update and
+ * changes the model's origin and angles only; the camera is untouched.
+ * Not ported: the burst-weapon (Glock/FAMAS) mode-switch offset and look sway.
+ */
+export class ViewmodelMotion implements BobState {
+  air = 0;
+  cycle = 0;
+  smooth: [number, number, number, number] = [0, 0, 0, 0];
+  bob: SourceVector = [0, 0, 0];
+  private readonly euler = new Euler(0, 0, 0, 'YXZ');
+  private readonly inverseCamera = new Quaternion();
+  private readonly offset = new Vector3();
+
+  /** Kept for the air-only callers and tests. */
+  get amount() {return this.air;}
+  set amount(value: number) {this.air = value;}
+
+  reset() {this.air = 0; this.cycle = 0; this.smooth = [0, 0, 0, 0]; this.bob = [0, 0, 0];}
+
+  /** One native update. Returns the Source origin offset and the model's Source angles. */
+  step(base: SourceAngles, grounded: boolean, frame?: Omit<BobFrame, 'grounded'>): {origin: SourceVector; angles: SourceAngles} {
+    let [pitch, yaw, roll] = base.map(f) as SourceAngles;
+    const origin: SourceVector = [0, 0, 0];
+    const target = grounded ? 0 : f(2), gap = f(target - this.air);
+    this.air = gap > AIR_STEP ? f(this.air + AIR_STEP) : gap < -AIR_STEP ? f(this.air - AIR_STEP) : target;
+    pitch = f(pitch - f(this.air * AIR_PITCH));
+    origin[2] = f(origin[2] - f(AIR_DROP * this.air));
+    if (frame) {
+      const dt = f(frame.dt);
+      let alpha = f(dt / ALPHA_TIME);
+      if (1 < alpha) alpha = ALPHA_LONG;
+      const [lx, ly, lz] = bodyLocal(frame.velocity.map(f) as SourceVector, frame.bodyYaw);
+      const lx2 = f(lx * lx), ly2 = f(ly * ly);
+      const fraction = Math.min(f(f(Math.sqrt(f(lx2 + ly2))) / f(frame.maxSpeed)), 1);
+      const speed = f(Math.sqrt(f(f(f(lz * lz) + ly2) + lx2)));
+      let direction: SourceVector = [0, 0, 0];
+      if (speed >= TINY && speed <= HUGE) {
+        const inverse = f(1 / speed);
+        direction = [f(lx * inverse), f(ly * inverse), f(lz * inverse)];
+      } else if (speed !== 0) {
+        direction = [lx, ly, lz].map(value => f(value / speed)) as SourceVector;
+      }
+      const goal = [f(direction[0] * fraction), f(direction[1] * fraction), f(direction[2] * fraction), fraction];
+      this.smooth = this.smooth.map((value, index) => toward(value, goal[index], alpha)) as BobState['smooth'];
+      const weight = this.smooth[3];
+      const amplitude = frame.zoomed ? ZOOMED_AMPLITUDE : 1;
+      this.cycle = f(f(f(f(dt / (frame.zoomed ? CYCLE_TIME_ZOOMED : CYCLE_TIME)) * weight) * PI) + this.cycle);
+      const sine = f(Math.sin(this.cycle)), cosine = f(Math.cos(this.cycle));
+      const swing = f(f(amplitude * weight) * sine);
+      const groundFactor = grounded ? 1 : 0;
+      const lift = f(f(f(.1) * swing) * groundFactor);
+      const sway = f(f(f(.15) * swing) * groundFactor);
+      const dip = f(f(.12) * f(swing * cosine));
+      const goals: SourceVector = [
+        f(f(-2 * Math.abs(this.smooth[0])) + lift),
+        f(f(f(.4) * this.smooth[1]) + sway),
+        f(dip - f(weight * f(.5))),
+      ];
+      this.bob = this.bob.map((value, index) => toward(value, goals[index], alpha)) as SourceVector;
+      const axes = sourceAngleVectors([pitch, yaw, roll]);
+      for (const [amount, axis] of [[this.bob[0], axes.forward], [this.bob[1], axes.side], [this.bob[2], axes.up]] as const)
+        for (let i = 0; i < 3; i++) origin[i] = f(f(amount * axis[i]) + origin[i]);
+      roll = f(roll + f(f(.5) * this.bob[2]));
+      pitch = f(pitch - f(f(.4) * this.bob[2]));
+      yaw = f(yaw - f(f(.3) * this.bob[1]));
+      yaw = f(f(f(f(yaw + 360) + 180) % 360) - 180);
+    }
+    pitch = -PITCH_LIMIT > pitch ? -PITCH_LIMIT : Math.min(PITCH_LIMIT, pitch);
+    return {origin, angles: [pitch, yaw, roll]};
+  }
+
+  /**
+   * Place the weapon in the stationary weapon scene. `frame` velocity is in
+   * trainer world metres/second (y up) and bodyYaw in trainer radians; without
+   * it only the air state applies (the earlier behaviour).
+   */
+  apply(model: {position: Vector3; quaternion: Quaternion}, view: ReturnType<typeof recoilView>, grounded: boolean,
+    frame?: {velocity: {x: number; y: number; z: number}; bodyYaw: number; maxSpeed: number; dt: number; zoomed: boolean}) {
+    const base: SourceAngles = [-view.pitch / DEG, view.yaw / DEG, -view.roll / DEG];
+    const {origin, angles} = this.step(base, grounded, frame && {maxSpeed: frame.maxSpeed, dt: frame.dt, zoomed: frame.zoomed,
+      bodyYaw: frame.bodyYaw / DEG, velocity: [-frame.velocity.z / UNIT, -frame.velocity.x / UNIT, frame.velocity.y / UNIT]});
+    // Yaw and roll as deltas, so wrapping never turns the model a full circle.
+    const yawDelta = ((angles[1] - base[1] + 540) % 360) - 180;
+    applyViewmodelRecoil(model.quaternion, view, -angles[0] * DEG, view.yaw + yawDelta * DEG, view.roll - (angles[2] - f(base[2])) * DEG);
+    this.inverseCamera.setFromEuler(this.euler.set(view.pitch, view.yaw, view.roll)).invert();
+    this.offset.set(-origin[1], origin[2], -origin[0]).multiplyScalar(UNIT).applyQuaternion(this.inverseCamera);
+    model.position.add(this.offset);
+  }
+}
