@@ -1,6 +1,6 @@
 import {clamp, UNIT} from '../actor-physics';
 import {verticalContact} from '../actor-collision';
-import type {Solid} from './geometry';
+import type {TerrainSolid} from '../terrain';
 import type {DuelActorSnapshot} from './types';
 
 export const BOT_COLLAPSE_SECONDS = 1.2;
@@ -34,7 +34,7 @@ export function deathView(seconds: number, eyeHeight: number) {
     pitch: .16 * drop, roll: .18 * drop, weaponDrop: clamp(seconds / .12, 0, 1)};
 }
 
-export function deathFeet(actor: Pick<DuelActorSnapshot, 'position' | 'feet'>, seconds: number, solids: readonly Solid[], verticalVelocity = 0) {
+export function deathFeet(actor: Pick<DuelActorSnapshot, 'position' | 'feet'>, seconds: number, solids: readonly TerrainSolid[], verticalVelocity = 0) {
   // Dead actors no longer advance their movement state, but their presentation
   // still needs a support surface when settling from a jump or on top of cover.
   const time = Math.max(0, seconds), to = actor.feet + verticalVelocity * time - .5 * 800 * UNIT * time ** 2;

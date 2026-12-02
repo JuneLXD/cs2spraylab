@@ -129,6 +129,7 @@ export class ActionSoundTimeline {
     }
     return due;
   }
+  hasActive(id: string | number) {return this.active.has(id) || !!this.actors.get(id)?.reloading;}
   cancel(id: string | number) {this.active.delete(id);}
   remove(id: string | number) {this.cancel(id); this.actors.delete(id);}
   clear() {this.active.clear(); this.actors.clear();}

@@ -6,6 +6,7 @@ type MaterialKind=keyof typeof textures.textures;
 /** Bounded cosmetic decals; collision and damage never read these meshes. */
 export class SurfaceImpacts {
   readonly pools = new Map<MaterialKind,{mesh:THREE.InstancedMesh;until:Float64Array;next:number}>();
+  private activeCount = 0;
   private geometry=new THREE.PlaneGeometry(1,1);
   private matrix=new THREE.Matrix4();
   private point=new THREE.Vector3();
@@ -37,14 +38,17 @@ export class SurfaceImpacts {
     const diameter=(kind==='glass'?.12:kind==='wood'?.065:.055)*Math.max(.5,Math.min(4,size));
     this.matrix.compose(this.point,this.rotation,this.scale.set(diameter,diameter,1));
     pool.mesh.setMatrixAt(index,this.matrix);pool.mesh.instanceMatrix.needsUpdate=true;
-    pool.mesh.count=Math.min(pool.mesh.count+1,pool.until.length);pool.until[index]=now+20;return true;
+    pool.mesh.count=Math.min(pool.mesh.count+1,pool.until.length);
+    if (!pool.until[index]) this.activeCount++;
+    pool.until[index]=now+20;return true;
   }
   update(now:number) {
+    if (!this.activeCount) return;
     for(const pool of this.pools.values())for(let i=0;i<pool.mesh.count;i++)if(pool.until[i]&&now>=pool.until[i]) {
-      pool.until[i]=0;this.matrix.makeScale(0,0,0);pool.mesh.setMatrixAt(i,this.matrix);pool.mesh.instanceMatrix.needsUpdate=true;
+      pool.until[i]=0;this.activeCount--;this.matrix.makeScale(0,0,0);pool.mesh.setMatrixAt(i,this.matrix);pool.mesh.instanceMatrix.needsUpdate=true;
     }
   }
-  clear(){for(const pool of this.pools.values()){pool.mesh.count=0;pool.next=0;pool.until.fill(0);}}
+  clear(){for(const pool of this.pools.values()){pool.mesh.count=0;pool.next=0;pool.until.fill(0);}this.activeCount=0;}
   dispose(){for(const pool of this.pools.values()){pool.mesh.removeFromParent();const m=pool.mesh.material as THREE.MeshStandardMaterial;m.map?.dispose();m.dispose();pool.mesh.dispose();}
     this.geometry.dispose();this.pools.clear();}
 }

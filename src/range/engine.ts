@@ -114,7 +114,22 @@ export class RangeEngine {
   private popPad?: THREE.Mesh;
   private popPadMaterial = new THREE.MeshBasicMaterial({color: '#4df3ff', transparent: true, opacity: .3, side: THREE.DoubleSide, depthWrite: false, fog: false});
   private popPadEdgeMaterial = new THREE.MeshBasicMaterial({color: '#4df3ff', transparent: true, opacity: .7, side: THREE.DoubleSide, depthWrite: false, fog: false});
+  private popPadColorApplied = '';
   private popPadFlashAt = -Infinity;
+  private readonly popLive = new Set<number>();
+  private readonly laneTags: THREE.Mesh[] = [];
+  private readonly laneMarkers: THREE.Mesh[] = [];
+  private lastActiveLane = -1;
+  private lastMarkerVisible?: boolean;
+  private lastTagVisible?: boolean;
+  private readonly scratchVec = new THREE.Vector3();
+  private crosshairVisibility?: string;
+  private crosshairTransform = '';
+  private crosshairGap = '';
+  private hitOpacity = '';
+  private cueHidden = [false, false];
+  private cueLeft = ['', ''];
+  private cueTop = ['', ''];
   /** Dimmer copies of popMaterial for balls that have taken hits, by damage step. */
   private popDamaged = new Map<number, THREE.MeshStandardMaterial | THREE.MeshMatcapMaterial>();
   /** The benches by the entrance: hidden in Pop, so they live outside the static batches. */
@@ -257,7 +272,7 @@ export class RangeEngine {
     this.viewScene.add(new THREE.HemisphereLight('#ffffff', '#696b64', .7));
     const key = new THREE.DirectionalLight('#fff4dd', 1.4); key.position.set(-2, 4, 2); this.viewScene.add(key);
     this.viewScene.add(this.weaponRoot);
-    this.muzzle.position.set(.2, -.1, -.9); this.viewScene.add(this.muzzle);
+    this.muzzle.position.set(.2, -.1, -.9);
     const surface = (name: string, repeatX: number, repeatY: number, color: string) => {
       const m = material(color);
       for (const [slot, suffix] of [['map', ''], ['normalMap', '-normal']] as const) {
@@ -321,8 +336,10 @@ export class RangeEngine {
     for (const x of [-8, 8]) this.box([.18, 4.5, .4], [x, 2.25, TARGET_Z - 1.6], steel);
     this.targets.forEach((target, i) => {
       const tag = this.label(i ? 'B' : 'A', .32, .16, '#ffffff'); tag.position.set(0, 2.05, 0); tag.name = 'lane-tag'; target.add(tag);
+      this.laneTags[i] = tag;
       const marker = new THREE.Mesh(new THREE.RingGeometry(.4, .44, 48), new THREE.MeshBasicMaterial({ color: GUIDE_COLORS.now, side: THREE.DoubleSide, transparent: true, opacity: .8 }));
       marker.name = 'active-lane'; marker.rotation.x = -Math.PI / 2; marker.position.y = .015; target.add(marker);
+      this.laneMarkers[i] = marker;
       this.scene.add(target);
     });
     this.scene.add(this.impacts, this.pop);
@@ -332,15 +349,24 @@ export class RangeEngine {
     batchStaticMeshes(this.scene, new Set(this.solids));
   }
   syncTargets() {
-    if (this.drillRevision !== this.sim.drillRevision) {
+    const drillChanged = this.drillRevision !== this.sim.drillRevision;
+    if (drillChanged) {
       this.drillRevision = this.sim.drillRevision; this.drillScenery.setScenario(this.sim.drill?.scenario); this.clearImpacts();
       if (this.renderer) this.renderer.shadowMap.needsUpdate = true;
     }
-    this.targets.forEach((target, i) => {
-      target.visible = (i === 0 || this.sim.settings.mode === 'transfer') && this.sim.settings.mode !== 'pop';
-      target.position.copy(vector(this.sim.targetPosition(i)));
-      target.updateMatrixWorld(true);
-    });
+    const isPop = this.sim.settings.mode === 'pop', isTransfer = this.sim.settings.mode === 'transfer';
+    for (let i = 0; i < this.targets.length; i++) {
+      const target = this.targets[i];
+      const visible = (i === 0 || isTransfer) && !isPop;
+      const becameVisible = visible && !target.visible;
+      target.visible = visible;
+      if (!visible) continue;
+      const pos = this.sim.targetPosition(i);
+      if (drillChanged || becameVisible || target.position.x !== pos.x || target.position.y !== pos.y || target.position.z !== pos.z) {
+        target.position.set(pos.x, pos.y, pos.z);
+        target.updateMatrixWorld(true);
+      }
+    }
   }
   async loadTarget() {
     try {
@@ -362,6 +388,7 @@ export class RangeEngine {
       });
       this.targets.forEach(target => {
         const model = cloneSkeleton(scene); target.add(model); this.targetModels.push(model);
+        target.updateMatrixWorld(true);
         const mixer = new THREE.AnimationMixer(model); this.mixers.push(mixer);
         this.targetActions.push(['idle_rifle', 'run_e_rifle', 'run_w_rifle'].flatMap(name => {
           const clip = animations.find(a => a.name.includes('/world/') && a.name.includes(name));
@@ -874,7 +901,10 @@ export class RangeEngine {
       // flashes the pad as they come back.
       if (pop.drainPadTrigger()) {this.popPadFlashAt = this.elapsed; this.audio.playPadSound(this.sim.settings.popPadSound, this.sim.settings.volume);}
       const armed = pop.pending.length > 0, flash = Math.max(0, 1 - (this.elapsed - this.popPadFlashAt) / .4);
-      this.popPadMaterial.color.set(this.sim.settings.popPadColor); this.popPadEdgeMaterial.color.set(this.sim.settings.popPadColor);
+      if (this.popPadColorApplied !== this.sim.settings.popPadColor) {
+        this.popPadColorApplied = this.sim.settings.popPadColor;
+        this.popPadMaterial.color.set(this.popPadColorApplied); this.popPadEdgeMaterial.color.set(this.popPadColorApplied);
+      }
       this.popPadMaterial.opacity = Math.max(armed ? .85 : .3, flash); this.popPadEdgeMaterial.opacity = Math.max(armed ? 1 : .7, flash);
     }
     const cleared = pop.drainPopped();
@@ -889,7 +919,8 @@ export class RangeEngine {
       const burst = (this.sim.settings.pop3D ? this.popSphereMaterial : this.popMaterial).clone(); burst.transparent = true; mesh.material = burst;
       this.popBursts.push({mesh, at: this.elapsed, radius: ball.radius});
     }
-    const live = new Set<number>(), ghosts = !!pop.wall && config.wallbang && this.sim.settings.popWallXray;
+    const live = this.popLive, ghosts = !!pop.wall && config.wallbang && this.sim.settings.popWallXray;
+    live.clear();
     for (const ball of pop.balls) {
       live.add(ball.id);
       let mesh = this.popMeshes.get(ball.id);
@@ -904,12 +935,18 @@ export class RangeEngine {
       if (mesh.material !== material) mesh.material = material;
     }
     for (const [id, mesh] of this.popMeshes) if (!live.has(id)) {this.popMeshes.delete(id); mesh.removeFromParent();}
-    this.popBursts = this.popBursts.filter(({mesh, at, radius}) => {
-      const t = (this.elapsed - at) / .18;
-      if (t >= 1) {mesh.removeFromParent(); (mesh.material as THREE.Material).dispose(); return false;}
-      mesh.scale.setScalar(radius * (1 + .9 * t)); (mesh.material as THREE.MeshStandardMaterial).opacity = 1 - t;
-      return true;
-    });
+    if (this.popBursts.length) {
+      let write = 0;
+      for (let i = 0; i < this.popBursts.length; i++) {
+        const entry = this.popBursts[i];
+        const t = (this.elapsed - entry.at) / .18;
+        if (t >= 1) {entry.mesh.removeFromParent(); (entry.mesh.material as THREE.Material).dispose(); continue;}
+        entry.mesh.scale.setScalar(entry.radius * (1 + .9 * t));
+        (entry.mesh.material as THREE.MeshStandardMaterial).opacity = 1 - t;
+        this.popBursts[write++] = entry;
+      }
+      this.popBursts.length = write;
+    }
   }
   /** A ball that has taken hits dims toward dark in three steps, so a spray shows its progress on it. */
   private popDamagedMaterial(fraction: number) {
@@ -990,6 +1027,7 @@ export class RangeEngine {
     this.clearInput?.();
     this.sim.publishPopResult(); this.sim.cancel(); this.saveAim();
     this.hitTime = 0;
+    this.hitOpacity = '0';
     this.hitmarker.style.opacity = this.hitCaption.style.opacity = '0';
     if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock();
   }
@@ -1118,12 +1156,21 @@ export class RangeEngine {
     this.previous = timestamp; this.elapsed += dt;
     this.repeatZoom(); this.syncTargets(); this.syncPop();
     const activeLane = this.sim.firing ? this.sim.targetForShot() : 0;
-    this.targets.forEach((t, i) => {
-      const marker = t.getObjectByName('active-lane') as THREE.Mesh;
-      marker.visible = !this.sim.drill;
-      (marker.material as THREE.MeshBasicMaterial).color.set(i === activeLane ? GUIDE_COLORS.now : GUIDE_COLORS.next);
-      t.getObjectByName('lane-tag')!.visible = this.sim.settings.mode === 'transfer';
-    });
+    if (!this.sim.pop) {
+      const markerVisible = !this.sim.drill, tagVisible = this.sim.settings.mode === 'transfer';
+      if (markerVisible !== this.lastMarkerVisible || activeLane !== this.lastActiveLane || tagVisible !== this.lastTagVisible) {
+        this.lastMarkerVisible = markerVisible; this.lastActiveLane = activeLane; this.lastTagVisible = tagVisible;
+        for (let i = 0; i < this.targets.length; i++) {
+          const marker = this.laneMarkers[i];
+          if (marker) {
+            marker.visible = markerVisible;
+            (marker.material as THREE.MeshBasicMaterial).color.set(i === activeLane ? GUIDE_COLORS.now : GUIDE_COLORS.next);
+          }
+          const tag = this.laneTags[i];
+          if (tag) tag.visible = tagVisible;
+        }
+      }
+    }
     const animation = Math.abs(this.sim.targetVelocity) < .1 ? 0 : this.sim.targetVelocity > 0 ? 1 : 2;
     const animationChanged = animation !== this.animationState && this.loadedTarget;
     if (animationChanged) {
@@ -1134,24 +1181,27 @@ export class RangeEngine {
     const animate = this.animationElapsed >= 1 / this.metrics.animationRate(this.sim.settings.quality) || animationChanged;
     if (animate) {
       this.mixers.forEach((m, i) => {if (this.targets[i].visible) m.update(this.animationElapsed);});
-      if (animationChanged) this.renderer.shadowMap.needsUpdate = true;
+      if (animationChanged && !this.sim.pop) this.renderer.shadowMap.needsUpdate = true;
     }
-    this.camera.position.copy(vector(this.sim.renderPosition()));
+    const renderPos = this.sim.renderPosition();
+    this.camera.position.set(renderPos.x, renderPos.y, renderPos.z);
     const visualRecoil = this.sim.slot === 3 ? {yaw: 0, pitch: 0} : this.sim.recovery.predict(this.sim.accumulator);
     const viewPunch = this.sim.viewPunch.sample(this.sim.time + this.sim.accumulator);
     const view = recoilView(this.sim.yaw, this.sim.pitch, visualRecoil, viewPunch);
     this.camera.rotation.set(view.pitch, view.yaw, 0, 'YXZ');
     const scoped = this.scope.update(this.sim.actions, this.camera, this.sim.time + this.sim.accumulator);
     this.weaponRoot.visible = !scoped;
-    this.crosshair.style.visibility = scoped || !holdPop(this.sim.pop?.config.variant) && this.sim.equipped !== 'knife' && !gameData.weapons[this.sim.equipped].showCrosshair ? 'hidden' : '';
+    const crossVis = scoped || !holdPop(this.sim.pop?.config.variant) && this.sim.equipped !== 'knife' && !gameData.weapons[this.sim.equipped].showCrosshair ? 'hidden' : '';
+    if (crossVis !== this.crosshairVisibility) {this.crosshairVisibility = crossVis; this.crosshair.style.visibility = crossVis;}
     this.camera.updateMatrixWorld();
     this.kick = Math.max(0, this.kick - dt * 10);
-    this.muzzle.intensity = 0;
     this.hitTime = Math.max(0, this.hitTime - dt);
-    this.hitmarker.style.opacity = this.hitTime > 0 ? '1' : '0';
-    this.hitCaption.style.opacity = this.hitTime > 0 ? '1' : '0';
+    const hitOpacity = this.hitTime > 0 ? '1' : '0';
+    if (hitOpacity !== this.hitOpacity) {
+      this.hitOpacity = hitOpacity;
+      this.hitmarker.style.opacity = this.hitCaption.style.opacity = hitOpacity;
+    }
     const moving = Math.hypot(this.sim.velocity.x, this.sim.velocity.z);
-    const drawing = Math.max(0,this.sim.equipReadyAt-this.sim.time);
     const reloadRemaining = Math.max(0, this.sim.reloadState.until - this.sim.time);
     const reloading = reloadRemaining > 0;
     this.viewAnimations.get(this.sim.equipped)?.update(reloadRemaining, this.sim.reloadState.phaseDuration||this.sim.stats.reload, this.sim.active ? dt : 0, {reloadEmpty: this.sim.reloadEmpty,
@@ -1171,47 +1221,67 @@ export class RangeEngine {
     this.weaponRoot.position.set(offset.x, offset.y + Math.sin(this.elapsed * 12) * Math.min(moving, 1) * .002, offset.z + modelKick * .015);
     this.viewAir.apply(this.weaponRoot, view, this.sim.grounded);
     if (modelKick && this.sim.slot !== 3) this.weaponRoot.rotation.x += modelKick * .02;
-    const point = vector(followCrosshairDirection(this.sim.yaw, this.sim.pitch, visualRecoil))
-      .multiplyScalar(10).add(this.camera.position).project(this.camera);
-    const crosshairOffset = followCrosshairOffset(this.sim.settings.follow ? point : {x: 0, y: 0}, this.width, this.height);
-    this.crosshair.style.transform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    let crossTransform: string;
+    if (this.sim.settings.follow) {
+      const dir = followCrosshairDirection(this.sim.yaw, this.sim.pitch, visualRecoil);
+      const point = this.scratchVec.set(dir.x, dir.y, dir.z).multiplyScalar(10).add(this.camera.position).project(this.camera);
+      const crosshairOffset = followCrosshairOffset(point, this.width, this.height);
+      crossTransform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    } else {
+      const crosshairOffset = followCrosshairOffset({x: 0, y: 0}, this.width, this.height);
+      crossTransform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    }
+    if (crossTransform !== this.crosshairTransform) {this.crosshairTransform = crossTransform; this.crosshair.style.transform = crossTransform;}
     // The dynamic gap is the live accuracy cone (penalty, movement, air, spread)
     // projected to the screen, as the game's HUD does, not a speed heuristic.
+    let crossGap = '0px';
     if (this.sim.settings.crosshair.dynamic) {
       const stats = this.sim.stats;
       const cone = this.sim.recovery.inaccuracy(moving / (stats.speed * UNIT), this.sim.input.walk,
         !this.sim.grounded, this.sim.verticalVelocity / UNIT);
-      this.crosshair.style.setProperty('--motion-gap',
-        `${dynamicCrosshairGap({inaccuracy: cone, spread: stats.spread}, this.height, VERTICAL_FOV)}px`);
-    } else this.crosshair.style.setProperty('--motion-gap', '0px');
+      crossGap = `${dynamicCrosshairGap({inaccuracy: cone, spread: stats.spread}, this.height, VERTICAL_FOV)}px`;
+    }
+    if (crossGap !== this.crosshairGap) {this.crosshairGap = crossGap; this.crosshair.style.setProperty('--motion-gap', crossGap);}
     const targetPosition = this.targets[activeLane].position;
     const dx = targetPosition.x - this.sim.position.x, dz = targetPosition.z - this.sim.position.z;
     const distance = Math.hypot(dx, dz);
-    this.cues.forEach((cue, i) => {
+    const cuesAllowed = this.sim.slot !== 3 && (this.sim.settings.mode === 'guided' || this.sim.settings.mode === 'transfer');
+    for (let i = 0; i < this.cues.length; i++) {
+      const cue = this.cues[i];
       const index = (this.sim.firing ? this.sim.shots : 0) + i;
-      const visible = this.sim.slot!==3 && ['guided', 'transfer'].includes(this.sim.settings.mode) && index < this.sim.burstSize;
-      if (!visible) {cue.hidden = true; return;}
+      const visible = cuesAllowed && index < this.sim.burstSize;
+      if (!visible) {
+        if (!this.cueHidden[i]) {this.cueHidden[i] = true; cue.hidden = true;}
+        continue;
+      }
       const target = this.sim.targetPosition(this.sim.targetForShot(index));
-      const p = visible ? this.sim.predictedRecoil(i===1) : {yaw:0,pitch:0};
+      const p = this.sim.predictedRecoil(i === 1);
       const angles = guidanceAngles(this.sim.position, target, p, visualRecoil, this.sim.settings.follow, viewPunch);
       const aim = direction(angles.yaw, angles.pitch);
-      const point = vector(aim).multiplyScalar(10).add(this.camera.position).project(this.camera);
-      cue.hidden = !visible || point.z > 1 || Math.abs(point.x) > .95 || Math.abs(point.y) > .88;
-      cue.style.left = `${(point.x + 1) * 50}%`; cue.style.top = `${(1 - point.y) * 50}%`;
-      const label = `${i ? 'NEXT' : 'NOW'} ${index + 1}${this.sim.settings.mode === 'transfer' ? this.sim.targetForShot(index) ? ' / B' : ' / A' : ''}`;
-      if (this.cueLabels[i].textContent !== label) this.cueLabels[i].textContent = label;
-    });
+      const point = this.scratchVec.set(aim.x, aim.y, aim.z).multiplyScalar(10).add(this.camera.position).project(this.camera);
+      const hide = point.z > 1 || Math.abs(point.x) > .95 || Math.abs(point.y) > .88;
+      if (hide !== this.cueHidden[i]) {this.cueHidden[i] = hide; cue.hidden = hide;}
+      if (!hide) {
+        const left = `${(point.x + 1) * 50}%`, top = `${(1 - point.y) * 50}%`;
+        if (left !== this.cueLeft[i]) {this.cueLeft[i] = left; cue.style.left = left;}
+        if (top !== this.cueTop[i]) {this.cueTop[i] = top; cue.style.top = top;}
+        const label = `${i ? 'NEXT' : 'NOW'} ${index + 1}${this.sim.settings.mode === 'transfer' ? this.sim.targetForShot(index) ? ' / B' : ' / A' : ''}`;
+        if (this.cueLabels[i].textContent !== label) this.cueLabels[i].textContent = label;
+      }
+    }
     this.demonstration.update(this.elapsed, policy.guideHz, this.sim.settings.animatedGuides);
     this.mouseDemonstration.update(this.elapsed, policy.guideHz, this.sim.settings.animatedGuides);
-    if (this.sim.settings.moving && this.elapsed - this.shadowAt > 1 / (this.sim.settings.quality === 'high' ? 30 : 15)) {
+    if (!this.sim.pop && this.sim.settings.moving && this.elapsed - this.shadowAt > 1 / (this.sim.settings.quality === 'high' ? 30 : 15)) {
       this.shadowAt = this.elapsed; this.renderer.shadowMap.needsUpdate = true;
     }
     this.renderer.setViewport(0, 0, this.width, this.height);
     this.shotEffects.update(this.elapsed); this.viewFlashes.update(this.elapsed);
     this.renderer.autoClear = true; this.renderer.render(this.scene, this.camera);
-    this.renderer.autoClear = false; this.renderer.clearDepth();
-    const v = this.viewViewport; this.renderer.setViewport(v.x, v.y, v.width, v.height);
-    this.renderer.render(this.viewScene, this.viewCamera);
+    if (this.weaponRoot.visible || this.viewFlashes.active) {
+      this.renderer.autoClear = false; this.renderer.clearDepth();
+      const v = this.viewViewport; this.renderer.setViewport(v.x, v.y, v.width, v.height);
+      this.renderer.render(this.viewScene, this.viewCamera);
+    }
     this.presentedDrill = this.sim.drillRevision;
     const oldResolution = this.metrics.adaptive;
     if (this.metrics.sample(dt, performance.now() - cpuStart, this.sim.settings.quality === 'auto', this.sim.active, this.sim.settings.frameLimit,frameSeconds)) {

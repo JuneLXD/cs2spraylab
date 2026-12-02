@@ -1,13 +1,14 @@
 import {KillFeed} from '../hud/KillFeed';
 import {AmmoBlock, EscHint, ScoreBar, ScoreCell, StatBlock, WeaponSlotList} from '../hud/Hud';
-import {useCallback, useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type Ref} from 'react';
+import {sameVisibleDuelStatus} from '../hud/status-compare';
+import {useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type Ref} from 'react';
 import {createPortal} from 'react-dom';
 import {ArrowRight, Plus, Eye, Hand, Pause, RotateCcw, ScanLine, Settings2, Shield, Target, X} from 'lucide-react';
 import {gameData, loadoutWeapon, type Settings} from '../config';
 import {botConfig, type BotOverride, type DuelConfig} from './config';
 import {DuelEngine, type DuelStatus} from './DuelEngine';
 import './duel.css';
-import {equipmentNames, equipmentStats, type Equipment} from '../equipment';
+import {equipmentNames, equipmentStats, type Equipment, type Slot} from '../equipment';
 import {DuelScorecard} from './DuelScorecard';
 import type {ProgressionController} from '../progression';
 import {cosmeticLabel} from '../cosmetics';
@@ -51,8 +52,11 @@ export function DuelStage({settings, openSettings, onEnter, suspended, progressi
   const [arenas, setArenas] = useState<BlitzArenaSet>();
   const [status, setStatus] = useState<DuelStatus>(initialStatus);
   const statusRef = useRef(status);
-  const reportStatus = useCallback((value: DuelStatus) => {statusRef.current = value; setStatus(value);}, []);
   const latest = useRef({config, onConsole}); latest.current = {config, onConsole};
+  const reportStatus = useCallback((value: DuelStatus) => {
+    statusRef.current = value;
+    setStatus(prev => sameVisibleDuelStatus(prev, value, variant, latest.current.config.roundSeconds) ? prev : value);
+  }, [variant]);
   const [hint, setHint] = useState(loadHint);
   const [panel, setPanel] = useState<'setup' | 'review'>('setup');
   const [error, setError] = useState('');
@@ -102,7 +106,10 @@ export function DuelStage({settings, openSettings, onEnter, suspended, progressi
     enter: async () => {dismissHint(); onEnter(); if (botzMode && engine.current?.sim.phase === 'result') engine.current.restart(); await engine.current?.enter();},
     newSession: async () => {engine.current?.restart(); await engine.current?.enter();},
     restart: () => engine.current?.restart(), pause: () => engine.current?.pause(), snapshot: () => statusRef.current,
-  }), [status, onEnter]);
+  }), [botzMode, onEnter]);
+  const onEquip = useCallback((slot: Slot) => engine.current?.equip(slot), []);
+  const onPause = useCallback(() => engine.current?.pause(), []);
+  const onReload = useCallback(() => engine.current?.sim.command(0, {reloadPressed: true}), []);
   const ready = !!engine.current && !error && (!(redlineMode || deathmatchMode || blitzMode) || !!workshop && !status.mapLoading);
   useEffect(() => onMenuStatus({ready, playing: status.phase !== 'ready' && !status.paused, paused: status.paused,
     result: botzMode && status.phase === 'result', input: status.input, error}), [ready, status.phase, status.paused, status.input, error, onMenuStatus]);
@@ -116,9 +123,9 @@ export function DuelStage({settings, openSettings, onEnter, suspended, progressi
   const profile = progression?.getSnapshot().profile;
   const label = (id: typeof equipped) => profile ? cosmeticLabel(profile, id) : equipmentNames[id];
   const useKey = keyHint(settings.keyboard, '+use', 'Use');
-  const crosshairStyle = {'--cross-color': settings.crosshair.color, '--cross-size': `${settings.crosshair.size}px`,
+  const crosshairStyle = useMemo(() => ({'--cross-color': settings.crosshair.color, '--cross-size': `${settings.crosshair.size}px`,
     '--cross-gap': `${settings.crosshair.gap}px`, '--cross-thickness': `${settings.crosshair.thickness}px`,
-    '--cross-outline': `${settings.crosshair.outline}px`, opacity: settings.crosshair.alpha} as CSSProperties;
+    '--cross-outline': `${settings.crosshair.outline}px`, opacity: settings.crosshair.alpha} as CSSProperties), [settings.crosshair]);
 
   return <div className="duel-layout">
     <div className={`duel-view sl-game-view ${botzMode ? 'sl-botz-view' : 'sl-duel-view'}`}>
@@ -126,10 +133,10 @@ export function DuelStage({settings, openSettings, onEnter, suspended, progressi
       <div className="duel-topline"><span className="range-badge"><i />{botzMode ? title.toUpperCase() : deathmatchMode ? 'DEATHMATCH' : blitzMode ? 'BLITZ · ANCIENT' : 'AI DUEL'}</span><span>{botzMode ? `${status.enemies} ${status.enemies === 1 ? 'BOT' : 'BOTS'} UP` : blitzMode ? `${status.enemies} ${status.enemies === 1 ? 'SWINGER' : 'SWINGERS'} LEFT` : `${status.enemies} ${status.enemies === 1 ? 'ENEMY' : 'ENEMIES'} LEFT`}</span></div>
       <KillFeed entries={status.killFeed ?? []}/>
       <div className="duel-tools">
-      <WeaponSlotList settings={settings} equipped={equipped} profile={profile} loadout={status.loadout} label="Duel equipment" equip={slot => engine.current?.equip(slot)}/>
+      <WeaponSlotList settings={settings} equipped={equipped} profile={profile} loadout={status.loadout} label="Duel equipment" equip={onEquip}/>
       <div className="weapon-action-tools"><button className="icon-button" aria-label="Inspect weapon" title={`Inspect weapon (${keyHint(settings.keyboard, '+lookatweapon')})`} onClick={()=>engine.current?.inspect()}><Eye size={16}/></button>
         {equipped !== 'knife' && (gameData.weapons[equipped].zoomLevels > 0 || gameData.weapons[equipped].hasBurst || gameData.weapons[equipped].isRevolver) && <button className="icon-button" aria-label="Secondary weapon mode" title={`${equipped === 'revolver' ? 'Quick alternate shot' : 'Scope / burst mode'} (${keyHint(settings.keyboard, '+attack2')})`} onClick={()=>engine.current?.secondary()}><ScanLine size={16}/></button>}</div>
-      {playing && <EscHint className="duel-exit" label={botzMode ? `Pause ${drill}` : deathmatchMode ? 'Pause deathmatch' : blitzMode ? 'Pause blitz' : 'Pause duel'} pause={() => engine.current?.pause()}/>}
+      {playing && <EscHint className="duel-exit" label={botzMode ? `Pause ${drill}` : deathmatchMode ? 'Pause deathmatch' : blitzMode ? 'Pause blitz' : 'Pause duel'} pause={onPause}/>}
       </div>
       <div className="follow-origin" ref={crosshair} aria-hidden="true"><div className={`crosshair ${settings.crosshair.t ? 't-style' : ''} ${settings.crosshair.size === 0 ? 'dot-only' : ''}`} style={crosshairStyle}>
         <i className="arm top"/><i className="arm right"/><i className="arm bottom"/><i className="arm left"/>{settings.crosshair.dot&&<i className="dot"/>}
@@ -185,7 +192,7 @@ export function DuelStage({settings, openSettings, onEnter, suspended, progressi
           reserve={equipped !== 'knife' && equipped !== 'zeus' ? status.reserve ?? equipmentStats(equipped).reserve : undefined}
           state={status.reloading ? `${status.reloadSilent ? 'Silent reload' : 'Reloading'} ${(status.reloadRemaining??0).toFixed(1)} s` : equipped === 'zeus' && status.recharge ? `Recharge ${Math.ceil(status.recharge)}s` : botzMode && botz.infiniteAmmo === 'magazine' && equipped !== 'knife' ? 'Never reload' : `${keyHint(settings.keyboard, '+reload')} reload`}
           reloadProgress={status.reloadProgress} input={!alive ? status.input : undefined}
-          reload={alive && equipped !== 'knife' && equipped !== 'zeus' ? () => engine.current?.sim.command(0, {reloadPressed: true}) : undefined}
+          reload={alive && equipped !== 'knife' && equipped !== 'zeus' ? onReload : undefined}
           reloadDisabled={status.reloading || !status.reserve || status.ammo === equipmentStats(equipped).magazine} reloadHint={`Reload (${keyHint(settings.keyboard, '+reload')})`}/>
       </div>
     </div>

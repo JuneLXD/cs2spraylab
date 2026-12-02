@@ -103,6 +103,7 @@ export class BloodEffects {
   get active() {return this.points.visible;}
   /** Advances every burst; `camera` and `renderer` size the points in world metres. */
   update(now: number, camera?: THREE.Camera, renderer?: THREE.WebGLRenderer) {
+    if (!this.points.visible) return;
     if (camera && renderer) {
       renderer.getDrawingBufferSize(this.viewport);
       this.material.uniforms.scale.value = camera.projectionMatrix.elements[5] * this.viewport.y / 2;

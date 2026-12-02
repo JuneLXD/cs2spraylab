@@ -188,75 +188,247 @@ export function traceActor(origin: Vec, direction: Vec, feet: Vec, crouch: boole
 
 export type SolidTrace = {distance: number; exitDistance: number; surfaceId: number; pieceId?: string; material?: SurfaceMaterial;
   entry?: Vec; exit?: Vec; normal?: Vec; exitNormal?: Vec; thickness: number};
+const MISS_TRACE: SolidTrace = {distance: Infinity, exitDistance: Infinity, surfaceId: -1, thickness: 0};
 export function traceSolid(origin: Vec, direction: Vec, arena: Arena, maxDistance = Infinity, state?: EnvironmentState): SolidTrace {
-  if (!validRay(origin, direction, maxDistance)) return {distance: Infinity, exitDistance: Infinity, surfaceId: -1, thickness: 0};
-  const index = rayIndex(arena);
-  return traceCandidates(origin, direction, arena, maxDistance, state, index ? rayCandidates(origin, direction, arena, maxDistance, state, index) : undefined);
+  if (!validRay(origin, direction, maxDistance)) return {...MISS_TRACE};
+  if (!state) {
+    const index = rayIndex(arena);
+    if (index) return traceIndexed(origin, direction, arena, maxDistance, index);
+  }
+  return traceCandidates(origin, direction, arena, maxDistance, state);
+}
+
+/** Fast occlusion query equivalent to `Number.isFinite(traceSolid(...).distance)`, stopping at the first hit. */
+export function isBlockedBySolid(origin: Vec, direction: Vec, arena: Arena, maxDistance = Infinity, state?: EnvironmentState): boolean {
+  if (!validRay(origin, direction, maxDistance)) return false;
+  if (!state) {
+    const index = rayIndex(arena);
+    if (index) return blockedIndexed(origin, direction, arena, maxDistance, index);
+  }
+  for (let i = 0; i < arena.solids.length; i++) {
+    const solid = resolveEnvironmentSolid(arena.solids[i], i, state);
+    if (!blocksShots(solid)) continue;
+    const {center: c, size: s} = solid;
+    const entry = boundsDistance(origin, direction,
+      c.x - s.x / 2, c.y - s.y / 2, c.z - s.z / 2, c.x + s.x / 2, c.y + s.y / 2, c.z + s.z / 2, maxDistance);
+    if (Number.isFinite(entry) && (!solid.shape || raySolidInterval(origin, direction, solid, maxDistance) !== undefined)) return true;
+  }
+  return false;
 }
 
 /** Every solid, for checking the indexed trace against. */
 export function traceSolidUnindexed(origin: Vec, direction: Vec, arena: Arena, maxDistance = Infinity, state?: EnvironmentState): SolidTrace {
-  if (!validRay(origin, direction, maxDistance)) return {distance: Infinity, exitDistance: Infinity, surfaceId: -1, thickness: 0};
+  if (!validRay(origin, direction, maxDistance)) return {...MISS_TRACE};
   return traceCandidates(origin, direction, arena, maxDistance, state);
+}
+
+// Same slab arithmetic as boundsDistance, taking pre-validated finite bounds without object lookups.
+function boundsDistanceFast(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number,
+  minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, maxDistance: number) {
+  let near = 0, far = Infinity;
+  if (Math.abs(dx) < 1e-12) {
+    if (ox < minX || ox > maxX) return Infinity;
+  } else {
+    const a = (minX - ox) / dx, b = (maxX - ox) / dx;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > near) near = lo;
+    if (hi < far) far = hi;
+    if (far < near) return Infinity;
+  }
+  if (Math.abs(dy) < 1e-12) {
+    if (oy < minY || oy > maxY) return Infinity;
+  } else {
+    const a = (minY - oy) / dy, b = (maxY - oy) / dy;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > near) near = lo;
+    if (hi < far) far = hi;
+    if (far < near) return Infinity;
+  }
+  if (Math.abs(dz) < 1e-12) {
+    if (oz < minZ || oz > maxZ) return Infinity;
+  } else {
+    const a = (minZ - oz) / dz, b = (maxZ - oz) / dz;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > near) near = lo;
+    if (hi < far) far = hi;
+    if (far < near) return Infinity;
+  }
+  return near <= maxDistance ? near : Infinity;
 }
 
 // Imported maps have thousands of static boxes. Above this many, a ray only tests the boxes in the 2 m columns it
 // crosses (xz), in order along the ray. Arenas with doors or breakables keep the full scan.
 const RAY_INDEX = 256, RAY_CELL = 2;
-type RayIndex = {minX: number; minZ: number; columns: number; rows: number; cells: number[][]};
+type RayIndex = {
+  minX: number; minZ: number; columns: number; rows: number;
+  cellOffsets: Int32Array; cellData: Int32Array;
+  bounds: Float64Array; flags: Uint8Array;
+  seen: Int32Array; stamp: number;
+};
 const rayIndexes = new WeakMap<readonly Solid[], RayIndex | null>();
 function rayIndex(arena: Arena): RayIndex | null {
   const cached = rayIndexes.get(arena.solids);
   if (cached !== undefined) return cached;
-  if (arena.solids.length <= RAY_INDEX || arena.solids.some(solid => solid.interaction)) {rayIndexes.set(arena.solids, null); return null;}
+  const solids = arena.solids, n = solids.length;
+  if (n <= RAY_INDEX || solids.some(solid => solid.interaction)) {rayIndexes.set(solids, null); return null;}
+  const bounds = new Float64Array(n * 6), flags = new Uint8Array(n);
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const {center: c, size: s} of arena.solids) {
-    minX = Math.min(minX, c.x - s.x / 2); maxX = Math.max(maxX, c.x + s.x / 2);
-    minZ = Math.min(minZ, c.z - s.z / 2); maxZ = Math.max(maxZ, c.z + s.z / 2);
+  for (let i = 0; i < n; i++) {
+    const solid = solids[i], c = solid.center, s = solid.size;
+    const x0 = c.x - s.x / 2, y0 = c.y - s.y / 2, z0 = c.z - s.z / 2;
+    const x1 = c.x + s.x / 2, y1 = c.y + s.y / 2, z1 = c.z + s.z / 2;
+    const base = i * 6;
+    bounds[base] = x0; bounds[base + 1] = y0; bounds[base + 2] = z0;
+    bounds[base + 3] = x1; bounds[base + 4] = y1; bounds[base + 5] = z1;
+    let flag = 0;
+    if (blocksShots(solid) && Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1) && x0 <= x1 && y0 <= y1 && z0 <= z1) flag |= 1;
+    if (solid.shape) flag |= 2;
+    flags[i] = flag;
+    if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
+    if (z0 < minZ) minZ = z0; if (z1 > maxZ) maxZ = z1;
   }
   const columns = Math.max(1, Math.ceil((maxX - minX) / RAY_CELL)), rows = Math.max(1, Math.ceil((maxZ - minZ) / RAY_CELL));
-  const cells = Array.from({length: columns * rows}, () => [] as number[]);
-  const column = (x: number) => Math.max(0, Math.min(columns - 1, Math.floor((x - minX) / RAY_CELL)));
-  const row = (z: number) => Math.max(0, Math.min(rows - 1, Math.floor((z - minZ) / RAY_CELL)));
-  arena.solids.forEach(({center: c, size: s}, i) => {
-    for (let r = row(c.z - s.z / 2); r <= row(c.z + s.z / 2); r++) for (let k = column(c.x - s.x / 2); k <= column(c.x + s.x / 2); k++) cells[r * columns + k].push(i);
-  });
-  const index = {minX, minZ, columns, rows, cells};
-  rayIndexes.set(arena.solids, index);
+  const cellCount = columns * rows;
+  const counts = new Int32Array(cellCount);
+  const clampCol = (x: number) => Math.max(0, Math.min(columns - 1, Math.floor((x - minX) / RAY_CELL)));
+  const clampRow = (z: number) => Math.max(0, Math.min(rows - 1, Math.floor((z - minZ) / RAY_CELL)));
+  for (let i = 0; i < n; i++) {
+    if (!(flags[i] & 1)) continue;
+    const base = i * 6;
+    const r0 = clampRow(bounds[base + 2]), r1 = clampRow(bounds[base + 5]);
+    const c0 = clampCol(bounds[base]), c1 = clampCol(bounds[base + 3]);
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) counts[r * columns + c]++;
+  }
+  const cellOffsets = new Int32Array(cellCount + 1);
+  for (let k = 0; k < cellCount; k++) cellOffsets[k + 1] = cellOffsets[k] + counts[k];
+  const cellData = new Int32Array(cellOffsets[cellCount]);
+  const cursor = new Int32Array(cellOffsets.subarray(0, cellCount));
+  for (let i = 0; i < n; i++) {
+    if (!(flags[i] & 1)) continue;
+    const base = i * 6;
+    const r0 = clampRow(bounds[base + 2]), r1 = clampRow(bounds[base + 5]);
+    const c0 = clampCol(bounds[base]), c1 = clampCol(bounds[base + 3]);
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      const cell = r * columns + c;
+      cellData[cursor[cell]++] = i;
+    }
+  }
+  const index: RayIndex = {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen: new Int32Array(n), stamp: 0};
+  rayIndexes.set(solids, index);
   return index;
 }
 
-/** Walks the columns along the ray, collecting their solids, until the next column starts beyond the nearest hit
- * found so far. Any solid entered before that point overlaps a column already walked. */
-function rayCandidates(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, state: EnvironmentState | undefined, index: RayIndex) {
-  const {minX, minZ, columns, rows, cells} = index, maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
+function nextStamp(index: RayIndex) {
+  let stamp = index.stamp + 1;
+  if (stamp >= 0x7fffffff) {index.seen.fill(0); stamp = 1;}
+  index.stamp = stamp;
+  return stamp;
+}
+
+/** Single-pass DDA traversal: tests each candidate once with a stamp array, preserving exact index tie-breaking. */
+function traceIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, index: RayIndex): SolidTrace {
+  const {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen} = index;
+  const maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
+  const ox = origin.x, oy = origin.y, oz = origin.z;
+  const dx = direction.x, dy = direction.y, dz = direction.z;
   let start = 0, end = maxDistance;
-  for (const [o, d, lo, hi] of [[origin.x, direction.x, minX, maxX], [origin.z, direction.z, minZ, maxZ]]) {
-    if (Math.abs(d) < 1e-12) {if (o < lo || o > hi) return []; continue;}
-    const a = (lo - o) / d, b = (hi - o) / d;
-    start = Math.max(start, Math.min(a, b)); end = Math.min(end, Math.max(a, b));
+  if (Math.abs(dx) < 1e-12) {if (ox < minX || ox > maxX) return {...MISS_TRACE};}
+  else {
+    const a = (minX - ox) / dx, b = (maxX - ox) / dx;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
   }
-  if (start > end) return [];
-  const seen = new Set<number>(), found: number[] = [];
-  const x = origin.x + direction.x * start, z = origin.z + direction.z * start;
-  let column = Math.max(0, Math.min(columns - 1, Math.floor((x - minX) / RAY_CELL))), row = Math.max(0, Math.min(rows - 1, Math.floor((z - minZ) / RAY_CELL)));
-  const stepX = direction.x > 0 ? 1 : -1, stepZ = direction.z > 0 ? 1 : -1;
-  const boundary = (cell: number, step: number, lo: number, o: number, d: number) => Math.abs(d) < 1e-12 ? Infinity : (lo + (cell + (step > 0 ? 1 : 0)) * RAY_CELL - o) / d;
-  let nextX = boundary(column, stepX, minX, origin.x, direction.x), nextZ = boundary(row, stepZ, minZ, origin.z, direction.z);
-  const deltaX = Math.abs(direction.x) < 1e-12 ? Infinity : RAY_CELL / Math.abs(direction.x), deltaZ = Math.abs(direction.z) < 1e-12 ? Infinity : RAY_CELL / Math.abs(direction.z);
-  let nearest = maxDistance, entered = start;
+  if (Math.abs(dz) < 1e-12) {if (oz < minZ || oz > maxZ) return {...MISS_TRACE};}
+  else {
+    const a = (minZ - oz) / dz, b = (maxZ - oz) / dz;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
+  }
+  if (start > end) return {...MISS_TRACE};
+  const stamp = nextStamp(index);
+  let column = Math.max(0, Math.min(columns - 1, Math.floor((ox + dx * start - minX) / RAY_CELL)));
+  let row = Math.max(0, Math.min(rows - 1, Math.floor((oz + dz * start - minZ) / RAY_CELL)));
+  const stepX = dx > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
+  let nextX = Math.abs(dx) < 1e-12 ? Infinity : (minX + (column + (stepX > 0 ? 1 : 0)) * RAY_CELL - ox) / dx;
+  let nextZ = Math.abs(dz) < 1e-12 ? Infinity : (minZ + (row + (stepZ > 0 ? 1 : 0)) * RAY_CELL - oz) / dz;
+  const deltaX = Math.abs(dx) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dx);
+  const deltaZ = Math.abs(dz) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dz);
+  let nearest = maxDistance, entered = start, bestDist = Infinity, bestIndex = -1;
   while (column >= 0 && column < columns && row >= 0 && row < rows && entered <= nearest) {
-    for (const i of cells[row * columns + column]) {
-      if (seen.has(i)) continue;
-      seen.add(i); found.push(i);
-      const solid = resolveEnvironmentSolid(arena.solids[i], i, state);
-      if (!blocksShots(solid)) continue;
-      const interval = raySolidInterval(origin, direction, solid, nearest);
-      if (interval) nearest = Math.min(nearest, interval.entryDistance);
+    const cell = row * columns + column;
+    const from = cellOffsets[cell], to = cellOffsets[cell + 1];
+    for (let p = from; p < to; p++) {
+      const i = cellData[p];
+      if (seen[i] === stamp) continue;
+      seen[i] = stamp;
+      const base = i * 6;
+      const entry = boundsDistanceFast(ox, oy, oz, dx, dy, dz,
+        bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5], nearest);
+      if (entry > bestDist || (entry === bestDist && i >= bestIndex) || !Number.isFinite(entry)) continue;
+      if (flags[i] & 2) {
+        const interval = raySolidInterval(origin, direction, arena.solids[i], nearest);
+        if (!interval) continue;
+        const dist = interval.entryDistance;
+        if (dist < bestDist || (dist === bestDist && i < bestIndex)) {
+          bestDist = dist; bestIndex = i;
+          if (dist < nearest) nearest = dist;
+        }
+      } else {
+        bestDist = entry; bestIndex = i;
+        if (entry < nearest) nearest = entry;
+      }
     }
     if (nextX < nextZ) {entered = nextX; nextX += deltaX; column += stepX;} else {entered = nextZ; nextZ += deltaZ; row += stepZ;}
   }
-  return found.sort((a, b) => a - b);
+  if (bestIndex < 0) return {...MISS_TRACE};
+  const winner = arena.solids[bestIndex];
+  const interval = raySolidInterval(origin, direction, winner, maxDistance)!;
+  return traceFromInterval(origin, direction, winner, bestIndex, interval);
+}
+
+function blockedIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, index: RayIndex): boolean {
+  const {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen} = index;
+  const maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
+  const ox = origin.x, oy = origin.y, oz = origin.z;
+  const dx = direction.x, dy = direction.y, dz = direction.z;
+  let start = 0, end = maxDistance;
+  if (Math.abs(dx) < 1e-12) {if (ox < minX || ox > maxX) return false;}
+  else {
+    const a = (minX - ox) / dx, b = (maxX - ox) / dx;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
+  }
+  if (Math.abs(dz) < 1e-12) {if (oz < minZ || oz > maxZ) return false;}
+  else {
+    const a = (minZ - oz) / dz, b = (maxZ - oz) / dz;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
+  }
+  if (start > end) return false;
+  const stamp = nextStamp(index);
+  let column = Math.max(0, Math.min(columns - 1, Math.floor((ox + dx * start - minX) / RAY_CELL)));
+  let row = Math.max(0, Math.min(rows - 1, Math.floor((oz + dz * start - minZ) / RAY_CELL)));
+  const stepX = dx > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
+  let nextX = Math.abs(dx) < 1e-12 ? Infinity : (minX + (column + (stepX > 0 ? 1 : 0)) * RAY_CELL - ox) / dx;
+  let nextZ = Math.abs(dz) < 1e-12 ? Infinity : (minZ + (row + (stepZ > 0 ? 1 : 0)) * RAY_CELL - oz) / dz;
+  const deltaX = Math.abs(dx) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dx);
+  const deltaZ = Math.abs(dz) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dz);
+  let entered = start;
+  while (column >= 0 && column < columns && row >= 0 && row < rows && entered <= maxDistance) {
+    const cell = row * columns + column;
+    const from = cellOffsets[cell], to = cellOffsets[cell + 1];
+    for (let p = from; p < to; p++) {
+      const i = cellData[p];
+      if (seen[i] === stamp) continue;
+      seen[i] = stamp;
+      const base = i * 6;
+      const entry = boundsDistanceFast(ox, oy, oz, dx, dy, dz,
+        bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5], maxDistance);
+      if (Number.isFinite(entry) && (!(flags[i] & 2) || raySolidInterval(origin, direction, arena.solids[i], maxDistance) !== undefined)) return true;
+    }
+    if (nextX < nextZ) {entered = nextX; nextX += deltaX; column += stepX;} else {entered = nextZ; nextZ += deltaZ; row += stepZ;}
+  }
+  return false;
 }
 
 function traceCandidates(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, state: EnvironmentState | undefined, candidates?: readonly number[]): SolidTrace {

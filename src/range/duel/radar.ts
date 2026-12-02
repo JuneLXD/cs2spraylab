@@ -41,42 +41,91 @@ export class DuelRadar {
   readonly canvas: HTMLCanvasElement;
   private context: CanvasRenderingContext2D | null;
   private readonly size = 144;
+  private mapCanvas: HTMLCanvasElement | null = null;
+  private mapContext: CanvasRenderingContext2D | null = null;
+  private cachedSolids?: readonly Arena['solids'][number][];
+  private cachedLength = -1;
+  private cachedBounds = '';
+  private cachedSpan = 1;
+  private readonly mapResolution = 512;
   constructor(host: HTMLElement) {
     this.canvas = document.createElement('canvas'); this.canvas.className = 'duel-radar';
     this.canvas.setAttribute('aria-label', 'Radar: visible enemies and last known positions');
     this.canvas.width = this.canvas.height = this.size * 2;
     this.context = this.canvas.getContext('2d'); host.append(this.canvas);
   }
+  private ensureMapCache(arena: Arena) {
+    const worldSpan = Math.max(1e-6, arena.maxX - arena.minX, arena.maxZ - arena.minZ);
+    const boundsKey = `${arena.minX},${arena.maxX},${arena.minZ},${arena.maxZ},${arena.workshop ? 1 : 0}`;
+    if (this.mapCanvas && this.cachedSolids === arena.solids && this.cachedLength === arena.solids.length && this.cachedBounds === boundsKey) {
+      return this.mapCanvas;
+    }
+    if (!this.mapCanvas) {
+      this.mapCanvas = document.createElement('canvas');
+      this.mapCanvas.width = this.mapCanvas.height = this.mapResolution;
+      this.mapContext = this.mapCanvas.getContext('2d');
+    }
+    const mapCtx = this.mapContext;
+    if (!mapCtx) return null;
+    this.cachedSolids = arena.solids;
+    this.cachedLength = arena.solids.length;
+    this.cachedBounds = boundsKey;
+    this.cachedSpan = worldSpan;
+    const res = this.mapResolution, invSpan = res / worldSpan;
+    mapCtx.clearRect(0, 0, res, res);
+    mapCtx.fillStyle = '#a3b7ae';
+    mapCtx.globalAlpha = 1;
+    const workshop = !!arena.workshop;
+    for (let i = 0; i < arena.solids.length; i++) {
+      const solid = arena.solids[i];
+      if (solid.active === false || solid.passable) continue;
+      // An imported map's floor slab and low clips would paint the whole radar: draw only what stands at least 0.9 m tall.
+      if (workshop && (solid.center.y + solid.size.y / 2 < .9 || solid.shotBlocking === false)) continue;
+      const x = (solid.center.x - solid.size.x / 2 - arena.minX) * invSpan;
+      const z = (solid.center.z - solid.size.z / 2 - arena.minZ) * invSpan;
+      mapCtx.fillRect(x, z, solid.size.x * invSpan, solid.size.z * invSpan);
+    }
+    return this.mapCanvas;
+  }
   update(player: DuelActorSnapshot, contacts: RadarContact[], now: number, arena: Arena, settings: RadarSettings) {
     this.canvas.hidden = !settings.radarEnabled;
     const ctx = this.context;
     if (!ctx || !settings.radarEnabled) return;
-    const size = this.size;
-    ctx.setTransform(2, 0, 0, 2, 0, 0);ctx.clearRect(0, 0, size, size);
-    ctx.fillStyle = '#152421df';ctx.fillRect(0, 0, size, size);
-    ctx.save();ctx.beginPath();ctx.rect(1,1,size-2,size-2);ctx.clip();
-    const project = (point: Vec) => radarPoint(point,player.position,player.yaw,settings.radarRotate,settings.radarScale,arena,size);
-    ctx.fillStyle = '#a3b7ae';ctx.globalAlpha = .45;
-    for(const solid of arena.solids) {
-      if(solid.active===false||solid.passable)continue;
-      // An imported map's floor slab and low clips would paint the whole radar: draw only what stands at least 0.9 m tall.
-      if(arena.workshop&&(solid.center.y+solid.size.y/2<.9||solid.shotBlocking===false))continue;
-      const corners = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,z]) => project({x: solid.center.x+x*solid.size.x/2,y:0,z:solid.center.z+z*solid.size.z/2}));
-      ctx.beginPath();corners.forEach((point,index)=>index?ctx.lineTo(point.x,point.y):ctx.moveTo(point.x,point.y));ctx.closePath();ctx.fill();
+    const size = this.size, half = size / 2;
+    const worldSpan = Math.max(1e-6, arena.maxX - arena.minX, arena.maxZ - arena.minZ);
+    const scaleFactor = size * Math.max(.25, settings.radarScale) / worldSpan;
+    ctx.setTransform(2, 0, 0, 2, 0, 0); ctx.clearRect(0, 0, size, size);
+    ctx.fillStyle = '#152421df'; ctx.fillRect(0, 0, size, size);
+    ctx.save(); ctx.beginPath(); ctx.rect(1, 1, size - 2, size - 2); ctx.clip();
+    const mapCanvas = this.ensureMapCache(arena);
+    if (mapCanvas) {
+      ctx.save();
+      ctx.globalAlpha = .45;
+      ctx.translate(half, half);
+      if (settings.radarRotate) ctx.rotate(player.yaw);
+      ctx.scale(scaleFactor, scaleFactor);
+      ctx.translate(-player.position.x, -player.position.z);
+      ctx.drawImage(mapCanvas, arena.minX, arena.minZ, this.cachedSpan, this.cachedSpan);
+      ctx.restore();
     }
+    const cosine = settings.radarRotate ? Math.cos(player.yaw) : 1;
+    const sine = settings.radarRotate ? Math.sin(player.yaw) : 0;
     ctx.globalAlpha = 1;
-    for(const contact of contacts) {
-      const point=project(contact.position),age=now-contact.seenAt;
-      const x=Math.max(6,Math.min(size-6,point.x)),y=Math.max(6,Math.min(size-6,point.y));
-      ctx.globalAlpha = contact.dead ? .4 : Math.max(.2,1-age/RADAR_MEMORY_SECONDS);
-      ctx.fillStyle=age<.2?'#ff655e':'#d89687';ctx.strokeStyle='#f99987';
-      if(contact.dead) {ctx.beginPath();ctx.moveTo(x-3,y-3);ctx.lineTo(x+3,y+3);ctx.moveTo(x+3,y-3);ctx.lineTo(x-3,y+3);ctx.stroke();}
-      else {ctx.beginPath();ctx.arc(x,y,age<.2?4:3,0,Math.PI*2);ctx.fill();
-        if(contact.position.y-player.position.y>.7) {ctx.beginPath();ctx.moveTo(x-3,y-7);ctx.lineTo(x,y-10);ctx.lineTo(x+3,y-7);ctx.stroke();}}
+    for (const contact of contacts) {
+      const dx = contact.position.x - player.position.x, dz = contact.position.z - player.position.z;
+      const px = half + (dx * cosine - dz * sine) * scaleFactor;
+      const py = half + (dx * sine + dz * cosine) * scaleFactor;
+      const age = now - contact.seenAt;
+      const x = Math.max(6, Math.min(size - 6, px)), y = Math.max(6, Math.min(size - 6, py));
+      ctx.globalAlpha = contact.dead ? .4 : Math.max(.2, 1 - age / RADAR_MEMORY_SECONDS);
+      ctx.fillStyle = age < .2 ? '#ff655e' : '#d89687'; ctx.strokeStyle = '#f99987';
+      if (contact.dead) {ctx.beginPath(); ctx.moveTo(x - 3, y - 3); ctx.lineTo(x + 3, y + 3); ctx.moveTo(x + 3, y - 3); ctx.lineTo(x - 3, y + 3); ctx.stroke();}
+      else {ctx.beginPath(); ctx.arc(x, y, age < .2 ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+        if (contact.position.y - player.position.y > .7) {ctx.beginPath(); ctx.moveTo(x - 3, y - 7); ctx.lineTo(x, y - 10); ctx.lineTo(x + 3, y - 7); ctx.stroke();}}
     }
-    ctx.globalAlpha=1;ctx.translate(size/2,size/2);ctx.rotate(settings.radarRotate?0:-player.yaw);
-    ctx.fillStyle='#90efd5';ctx.beginPath();ctx.moveTo(0,-6);ctx.lineTo(4,4);ctx.lineTo(0,2);ctx.lineTo(-4,4);ctx.closePath();ctx.fill();
-    ctx.restore();ctx.strokeStyle='#afc7bc80';ctx.strokeRect(.5,.5,size-1,size-1);
+    ctx.globalAlpha = 1; ctx.translate(half, half); ctx.rotate(settings.radarRotate ? 0 : -player.yaw);
+    ctx.fillStyle = '#90efd5'; ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(4, 4); ctx.lineTo(0, 2); ctx.lineTo(-4, 4); ctx.closePath(); ctx.fill();
+    ctx.restore(); ctx.strokeStyle = '#afc7bc80'; ctx.strokeRect(.5, .5, size - 1, size - 1);
   }
-  dispose() {this.canvas.remove();}
+  dispose() {this.canvas.remove(); this.mapCanvas = null; this.mapContext = null; this.cachedSolids = undefined;}
 }

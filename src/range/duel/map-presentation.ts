@@ -74,6 +74,25 @@ export async function applyMapPresentation(scene: THREE.Object3D, name: string, 
         uniform vec3 nativeSunColor;
         uniform float nativeSunScale;
         uniform vec4 nativeSunShadowMask;\n` + shader.fragmentShader;
+      // Static surfaces discard direct/hemi/ambient scene lights in <lights_fragment_maps>;
+      // skip the unused direct-BRDF and scene-light loops entirely per pixel.
+      shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_begin>', `
+        vec3 geometryPosition = - vViewPosition;
+        vec3 geometryNormal = normal;
+        vec3 geometryViewDir = ( isOrthographic ) ? vec3( 0, 0, 1 ) : normalize( vViewPosition );
+        vec3 geometryClearcoatNormal = vec3( 0.0 );
+        #ifdef USE_CLEARCOAT
+          geometryClearcoatNormal = clearcoatNormal;
+        #endif
+        #if defined( RE_IndirectDiffuse )
+          vec3 iblIrradiance = vec3( 0.0 );
+          vec3 irradiance = vec3( 0.0 );
+        #endif
+        #if defined( RE_IndirectSpecular )
+          vec3 radiance = vec3( 0.0 );
+          vec3 clearcoatRadiance = vec3( 0.0 );
+        #endif
+      `);
       shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_maps>', `
         // Static surfaces are lit by the map's bake, not the generic arena sun.
         reflectedLight.directDiffuse = vec3(0.0);
@@ -93,7 +112,7 @@ export async function applyMapPresentation(scene: THREE.Object3D, name: string, 
         #endif
       `);
     };
-    material.customProgramCacheKey = () => 'native-map-rgbm-sun-3';
+    material.customProgramCacheKey = () => 'native-map-rgbm-sun-4';
     material.needsUpdate = true;
   }
 }

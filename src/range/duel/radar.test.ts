@@ -1,5 +1,5 @@
-import {describe, expect, it} from 'vitest';
-import {RadarMemory, radarPoint} from './radar';
+import {describe, expect, it, vi} from 'vitest';
+import {DuelRadar, RadarMemory, radarPoint} from './radar';
 import {testArena} from './geometry';
 import type {DuelActorSnapshot} from './types';
 
@@ -33,6 +33,40 @@ describe('radar spotting',()=>{
     for(const yaw of [0,Math.PI/2,Math.PI,-Math.PI/2]) {
       const point=radarPoint({x:-Math.sin(yaw)*5,y:0,z:-Math.cos(yaw)*5},player,yaw,true,.7,arena,144);
       expect(point.x).toBeCloseTo(72);expect(point.y).toBeLessThan(72);
+    }
+  });
+  it('pre-bakes static arena solids once and blits with a single drawImage across updates',()=>{
+    const contexts:{fillRect:ReturnType<typeof vi.fn>;drawImage:ReturnType<typeof vi.fn>}[]=[];
+    const origDoc=globalThis.document;
+    vi.stubGlobal('document',{
+      createElement:()=>{
+        const ctx={globalAlpha:1,fillStyle:'',strokeStyle:'',setTransform:vi.fn(),clearRect:vi.fn(),
+          fillRect:vi.fn(),strokeRect:vi.fn(),save:vi.fn(),restore:vi.fn(),rect:vi.fn(),clip:vi.fn(),
+          translate:vi.fn(),rotate:vi.fn(),scale:vi.fn(),beginPath:vi.fn(),closePath:vi.fn(),
+          moveTo:vi.fn(),lineTo:vi.fn(),arc:vi.fn(),fill:vi.fn(),stroke:vi.fn(),drawImage:vi.fn()};
+        contexts.push(ctx);
+        return {className:'',width:0,height:0,hidden:false,setAttribute:vi.fn(),getContext:()=>ctx,remove:vi.fn()};
+      },
+    });
+    try {
+      const radar=new DuelRadar({append:vi.fn()} as unknown as HTMLElement);
+      const arena=testArena();
+      for(let i=0;i<50;i++)arena.solids.push({center:{x:i*.2,y:1,z:0},size:{x:.1,y:2,z:.1}});
+      const p=actor(0,0,0),cfg={radarEnabled:true,radarRotate:true,radarScale:.7};
+      radar.update(p,[],0,arena,cfg);
+      expect(contexts).toHaveLength(2);
+      expect(contexts[1].fillRect).toHaveBeenCalledTimes(50);
+      expect(contexts[0].drawImage).toHaveBeenCalledTimes(1);
+      radar.update({...p,yaw:.5},[],.1,arena,cfg);
+      radar.update({...p,yaw:1},[],.2,arena,cfg);
+      expect(contexts[1].fillRect).toHaveBeenCalledTimes(50);
+      expect(contexts[0].drawImage).toHaveBeenCalledTimes(3);
+      arena.solids=[...arena.solids,{center:{x:2,y:1,z:2},size:{x:1,y:2,z:1}}];
+      radar.update(p,[],.3,arena,cfg);
+      expect(contexts[1].fillRect).toHaveBeenCalledTimes(101);
+      radar.dispose();
+    } finally {
+      vi.stubGlobal('document',origDoc);
     }
   });
 });

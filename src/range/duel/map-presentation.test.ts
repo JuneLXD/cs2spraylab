@@ -74,10 +74,12 @@ describe('imported map lighting resources', () => {
     expect(load).toHaveBeenCalledWith('/maps/de_ancient-lightmap.webp?v=2');
     expect(material.lightMap?.channel).toBe(1); expect(layered.lightMap?.channel).toBe(2);
     expect(layered.lightMap?.source).toBe(light.source);
-    const shader = {uniforms: {}, fragmentShader: '#include <lights_fragment_maps>'} as THREE.WebGLProgramParametersWithUniforms;
+    const shader = {uniforms: {}, fragmentShader: '#include <lights_fragment_begin>\n#include <lights_fragment_maps>'} as THREE.WebGLProgramParametersWithUniforms;
     layered.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
     expect(shader.uniforms.nativeSunColor.value.toArray()).toEqual([3.34, 3.13, 2.43]);
     expect(shader.fragmentShader).toContain('dot(worldNormal, nativeSunDirection)');
+    expect(shader.fragmentShader).not.toContain('#include <lights_fragment_begin>');
+    expect(shader.fragmentShader).not.toContain('getDirectionalLightInfo');
     disposeResources([scene]); expect(shadowDispose).toHaveBeenCalledOnce();
   });
 });

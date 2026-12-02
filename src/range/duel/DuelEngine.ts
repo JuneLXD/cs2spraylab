@@ -23,7 +23,7 @@ import {attachBindInput} from '../keybinds/dom-input';
 import {protectedCodes} from '../keybinds/profile';
 import {VIEWMODEL_FOV, VIEWMODEL_OFFSET, viewmodelFov, viewmodelOffset, viewmodelViewport, viewmodelAspect} from '../viewmodel';
 import {botConfig, type DuelConfig} from './config';
-import {acousticSolids, duelArena, traceSolid, type Arena, type Solid} from './geometry';
+import {acousticSolids, duelArena, isBlockedBySolid, traceSolid, type Arena, type Solid} from './geometry';
 import {DuelSimulation} from './simulation';
 import type {DuelActorSnapshot, DuelEvent} from './types';
 import {DuelAnimator, nativeGestureClips} from './animation';
@@ -65,7 +65,7 @@ import {actorShadows,ActorShadowRenderer} from './shadow-scene';
 import {BOTZ_PLAYER_SPAWN, botzArena, botzDuelConfig, botzSummary, loadBotzHistory, sanitizeBotzConfig, saveBotzHistory,
   type BotzConfig, type BotzHistory, type BotzSummary} from './botz';
 import {REFLEX_ISLAND, REFLEX_ISLAND_HALF, REFLEX_REACH, reflexArena} from './reflex';
-import {arenaFloor} from './traversal';
+import {arenaFloor, arenaTerrainNear} from './traversal';
 import {blitzDuelConfig, blitzLevel, loadBlitzHistory, nextArena, saveBlitzHistory, smartStep, type BlitzArenaSet, type BlitzConfig, type BlitzHistory} from './blitz';
 import type {SkillLevel} from './config';
 
@@ -224,8 +224,14 @@ export class DuelEngine {
   /** Reflex arrivals already shown as a caption. */
   private arrivalsShown = 0;
   private generations = new Map<number, number>();
+  private actorEquipment = new Map<number, Equipment>();
+  private deathWorldReady = new Set<number>();
   private playerGeneration = 1;
   private workshopModel?: THREE.Group;
+  private crosshairVisibility?: string;
+  private crosshairTransform = '';
+  private crosshairGap = '';
+  private readonly soundDir: Vec = {x: 0, y: 0, z: 0};
 
   constructor(private readonly host: HTMLElement, private readonly crosshair: HTMLElement,
     private readonly onStatus: (status: DuelStatus) => void,
@@ -345,8 +351,15 @@ export class DuelEngine {
 
   /** Ragdolls test at most 128 boxes: on an imported map, the ones nearest the body. */
   private deathBoxes(near?: Vec) {
+    if (this.sim.arena.workshop && near) {
+      const local = arenaTerrainNear(this.sim.arena, near, 4);
+      if (local.length <= 128) return local;
+      const gap = (box: {center: Vec; size: Vec}) => Math.hypot(Math.max(0, Math.abs(near.x - box.center.x) - box.size.x / 2),
+        Math.max(0, Math.abs(near.y - box.center.y) - box.size.y / 2), Math.max(0, Math.abs(near.z - box.center.z) - box.size.z / 2));
+      return local.map(box => ({box, gap: gap(box)})).sort((a, b) => a.gap - b.gap).slice(0, 128).map(({box}) => box);
+    }
     const boxes = this.sim.arena.solids.filter(blocksMovement);
-    if (!this.sim.arena.workshop || !near || boxes.length <= 128) return boxes;
+    if (!near || boxes.length <= 128) return boxes;
     const gap = (box: Solid) => Math.hypot(Math.max(0, Math.abs(near.x - box.center.x) - box.size.x / 2),
       Math.max(0, Math.abs(near.y - box.center.y) - box.size.y / 2), Math.max(0, Math.abs(near.z - box.center.z) - box.size.z / 2));
     return boxes.map(box => ({box, gap: gap(box)})).sort((a, b) => a.gap - b.gap).slice(0, 128).map(({box}) => box);
@@ -397,7 +410,11 @@ export class DuelEngine {
     this.environmentRevision=this.sim.environment.revision;
     syncEnvironmentRenderMap(this.environmentModels,this.sim.environment);
     this.acoustics.setBoxes(acousticSolids(this.sim.arena));
-    for(const [id,animator] of this.animators)animator.setDeathWorld({floor:arenaFloor(this.sim.arena),boxes:this.deathBoxes(this.sim.actors[id]?.position)});
+    this.deathWorldReady.clear();
+    for(const [id,animator] of this.animators) {
+      const actor=this.sim.actors[id];
+      if(actor&&!actor.alive){animator.setDeathWorld({floor:arenaFloor(this.sim.arena),boxes:this.deathBoxes(actor.position)});this.deathWorldReady.add(id);}
+    }
   }
 
   private decorateShell() {
@@ -484,6 +501,7 @@ export class DuelEngine {
       add([outer * 2 + .08, .006, .08], [x, .005, z + side * outer], line);
       add([.08, .006, outer * 2 + .08], [x + side * outer, .005, z], line);
     }
+    batchStaticMeshes(marks);
     this.scene.add(marks);
   }
 
@@ -526,6 +544,7 @@ export class DuelEngine {
     this.botMuzzles.clear();
     disposeSkeletons(this.actors);
     this.actors.clear(); this.models.clear(); this.heldWeapons.clear(); this.generations.clear();
+    this.actorEquipment.clear(); this.deathWorldReady.clear();
     this.hitboxPoses.clear();
     if (!this.targetScene) return;
     for (const actor of this.sim.snapshot().slice(1)) this.buildActor(actor);
@@ -544,18 +563,31 @@ export class DuelEngine {
     const animator=new DuelAnimator(model, this.targetClips, (actor.id * .317) % 1, actor.equipment);
     animator.addGestureClips(this.gestureClips.get(actor.equipment)??[]);
     animator.addFlinchClips(this.flinchClips);
-    animator.setDeathWorld({floor:arenaFloor(this.sim.arena),boxes:this.deathBoxes(actor.position)});
+    if (!actor.alive) {
+      animator.setDeathWorld({floor:arenaFloor(this.sim.arena),boxes:this.deathBoxes(actor.position)});
+      this.deathWorldReady.add(actor.id);
+    }
     this.animators.set(actor.id,animator);
     this.generations.set(actor.id, actor.generation);
+    this.actorEquipment.set(actor.id, actor.equipment);
   }
 
-  /** Aim Botz respawns reuse the actor id: replace the ragdoll with a fresh model. */
+  /** Aim Botz / DM respawns reuse the actor id: reset the rig in-place when the weapon is unchanged. */
   private respawnActor(actor: DuelActorSnapshot) {
-    const old = this.models.get(actor.id);
+    const existing = this.models.get(actor.id), animator = this.animators.get(actor.id);
+    if (existing && animator && this.actorEquipment.get(actor.id) === actor.equipment) {
+      animator.reset((actor.id * .317) % 1);
+      const held = this.heldWeapons.get(actor.id);
+      if (held) held.visible = actor.alive;
+      applyImmunityAlpha(existing, !!actor.immune && actor.alive);
+      this.deaths.delete(actor.id); this.animationTimes.delete(actor.id); this.deathWorldReady.delete(actor.id);
+      this.generations.set(actor.id, actor.generation);
+      return;
+    }
     this.animators.get(actor.id)?.dispose(); this.animators.delete(actor.id);
-    if (old) {disposeSkeletons(old); this.actors.remove(old);}
+    if (existing) {disposeSkeletons(existing); this.actors.remove(existing);}
     this.models.delete(actor.id); this.heldWeapons.delete(actor.id); this.botMuzzles.delete(actor.id);
-    this.hitboxPoses.delete(actor.id);
+    this.hitboxPoses.delete(actor.id); this.actorEquipment.delete(actor.id); this.deathWorldReady.delete(actor.id);
     this.deaths.delete(actor.id); this.animationTimes.delete(actor.id);
     if (this.targetScene) this.buildActor(actor);
   }
@@ -1212,9 +1244,14 @@ export class DuelEngine {
   }
 
   private soundLocation(point: Vec, range = 55): SpatialSound {
-    const delta = v3(point).sub(this.camera.position), distance = delta.length();
-    return {position: point, range, occluded: distance > .1 &&
-      traceSolid(this.camera.position, delta.normalize(), this.sim.arena, distance - .05).distance < distance - .05};
+    const dx = point.x - this.camera.position.x, dy = point.y - this.camera.position.y, dz = point.z - this.camera.position.z;
+    const distance = Math.hypot(dx, dy, dz);
+    let occluded = false;
+    if (distance > .1) {
+      this.soundDir.x = dx / distance; this.soundDir.y = dy / distance; this.soundDir.z = dz / distance;
+      occluded = isBlockedBySolid(this.camera.position, this.soundDir, this.sim.arena, distance - .05);
+    }
+    return {position: point, range, occluded};
   }
 
   private clearEffects() {
@@ -1225,9 +1262,9 @@ export class DuelEngine {
     for(const drop of this.sim.drops) {
       if(drop.picked)continue;
       const existing=this.dropModels.get(drop.id);
-      if(existing){existing.position.copy(v3(drop.position));continue;}
+      if(existing){existing.position.set(drop.position.x,drop.position.y,drop.position.z);continue;}
       const source=this.worldWeapons.get(drop.equipment);if(!source)continue;
-      const model=source.clone(true);model.position.copy(v3(drop.position));
+      const model=source.clone(true);model.position.set(drop.position.x,drop.position.y,drop.position.z);
       model.rotation.set(0,this.sim.actors[drop.id]?.yaw??0,Math.PI/2);
       model.userData.spraylabDropId=drop.id;
       this.scene.add(model);this.dropModels.set(drop.id,model);
@@ -1237,7 +1274,9 @@ export class DuelEngine {
   private syncActors(snapshots: DuelActorSnapshot[], dt: number) {
     this.animationClock += dt;
     this.frustum.setFromProjectionMatrix(this.projectionView.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse));
-    for (const actor of snapshots.slice(1)) {
+    const animationRate = this.metrics.animationRate(this.settings.quality);
+    for (let i = 1; i < snapshots.length; i++) {
+      const actor = snapshots[i];
       if (this.models.has(actor.id) && this.generations.get(actor.id) !== actor.generation) this.respawnActor(actor);
       const model = this.models.get(actor.id);
       if (!model) continue;
@@ -1248,19 +1287,25 @@ export class DuelEngine {
         this.deaths.set(actor.id, this.animationClock); this.animationTimes.delete(actor.id);
       }
       const deathAge = this.animationClock - (this.deaths.get(actor.id) ?? this.animationClock);
-      model.position.set(actor.position.x, actor.alive ? actor.feet : deathFeet(actor, deathAge, this.sim.arena.solids,
+      model.position.set(actor.position.x, actor.alive ? actor.feet : deathFeet(actor, deathAge, arenaTerrainNear(this.sim.arena, actor.position),
         this.sim.actors[actor.id].verticalVelocity), actor.position.z);
       model.rotation.y = actor.yaw - Math.PI;
       applyImmunityAlpha(model, !!actor.immune && actor.alive);
       if (model.visible || !actor.alive) {
-        const elapsed = this.animationTimes.has(actor.id) ? this.animationClock - this.animationTimes.get(actor.id)! : dt;
-        if (dt > 0 && this.animationTimes.has(actor.id) && elapsed < 1 / this.metrics.animationRate(this.settings.quality)) continue;
+        const lastAnim = this.animationTimes.get(actor.id);
+        const elapsed = lastAnim !== undefined ? this.animationClock - lastAnim : dt;
+        if (dt > 0 && lastAnim !== undefined && elapsed < 1 / animationRate) continue;
+        const animator = this.animators.get(actor.id);
+        if (!actor.alive && animator && !this.deathWorldReady.has(actor.id)) {
+          animator.setDeathWorld({floor: arenaFloor(this.sim.arena), boxes: this.deathBoxes(actor.position)});
+          this.deathWorldReady.add(actor.id);
+        }
         const weapon=this.sim.actors[actor.id].weapon;
-        this.animators.get(actor.id)?.update(this.sim.phase === 'result' && actor.alive
+        animator?.update(this.sim.phase === 'result' && actor.alive
           ? {...actor, velocity: {x: 0, z: 0}} : actor, dt > 0 ? elapsed : 0, actor.alive ? undefined : deathAge,
           {reloadRemaining:Math.max(0,weapon.reloadUntil-this.sim.time),reloadDuration:weapon.reload.phaseDuration||equipmentStats(actor.equipment).reload,
             reloadPhase:weapon.reloadPhase,reloadProgress:weapon.reload.progress,
-            deathVelocity:{...actor.velocity,y:actor.verticalVelocity??0}});
+            deathVelocity:actor.alive?undefined:{x:actor.velocity.x,y:actor.verticalVelocity??0,z:actor.velocity.z}});
         this.animationTimes.set(actor.id, this.animationClock);
       }
     }
@@ -1281,21 +1326,26 @@ export class DuelEngine {
     this.viewCamera.updateProjectionMatrix();
   }
 
-  private report() {
-    const [player, ...bots] = this.sim.renderSnapshot();
+  private report(snapshots?: DuelActorSnapshot[]) {
+    const current = snapshots ?? this.sim.renderSnapshot();
+    const player = current[0];
+    let enemies = 0;
+    for (let i = 1; i < current.length; i++) if (current[i].alive) enemies++;
+    const door = this.sim.nearestDoor();
+    const needsReview = this.sim.phase !== 'fighting' || this.paused;
     this.onStatus({killFeed: this.killFeed.visible(this.animationClock), phase: this.sim.phase, paused: this.paused, outcome: this.sim.phase==='result'?this.sim.outcome:undefined,
       health: player.health, armor: player.armor, ammo: player.ammo, reloading: player.reloading,
       reloadRemaining: Math.max(0,this.sim.actors[0].weapon.reloadUntil-this.sim.time),
       reloadProgress: player.reloading ? this.sim.actors[0].weapon.reload.progress : undefined,
       reserve:player.reserve,reloadSilent:player.reloadSilent,recharge:Math.max(0,this.sim.actors[0].weapon.rechargeUntil-this.sim.time),
-      enemies: bots.filter(bot => bot.alive).length, seconds: this.sim.time, kills: this.kills,
+      enemies, seconds: this.sim.time, kills: this.kills,
       damage: this.damage, input: this.inputName, caption: this.animationClock < this.captionUntil ? this.caption : '',
       mapLoading: !!this.workshop && !this.workshopModel,
       shortcutProtected: this.shortcuts.protected, nextRoundIn: this.roundFlow.remaining(this.config.feedbackSeconds),
       immuneFor: this.sim.deathmatch ? Math.max(0, (this.sim.actors[0].immuneUntil ?? 0) - this.sim.time) : undefined,
       ...(this.sim.deathmatch ? {deathmatch: true, deaths: this.sim.deathmatchStats.deaths, respawnIn: this.sim.respawnIn(0)} : {}),
-      equipped: player.equipment, review: this.sim.coach.review(), history: this.history,
-      loadout: this.sim.loadout, pickup: this.sim.nearestPickup()?.equipment, interaction:this.sim.nearestDoor()?.open?'Close door':this.sim.nearestDoor()?'Open door':undefined, arenaDesign: this.sim.arena.design,
+      equipped: player.equipment, review: needsReview ? this.sim.coach.review() : undefined, history: this.history,
+      loadout: this.sim.loadout, pickup: this.sim.nearestPickup()?.equipment, interaction: door?.open ? 'Close door' : door ? 'Open door' : undefined, arenaDesign: this.sim.arena.design,
       ...(this.botz ? {botz: botzSummary(this.sim.botzStats, this.sim.time, this.botz.sessionSeconds), botzHistory: this.botzHistory} : {}),
       ...(this.blitz ? {blitz: {arena: this.blitzRun.index + 1, arenas: this.blitzArenas.length, name: this.blitzArenas[this.blitzRun.index % Math.max(1, this.blitzArenas.length)]?.name ?? '',
         level: this.blitzLevel ?? this.config.skill, deaths: this.blitzRun.deaths, clears: this.blitzRun.clears, swung: this.sim.blitzSwung(), history: this.blitzHistory}} : {})});
@@ -1358,7 +1408,7 @@ export class DuelEngine {
     const deathAge = this.animationClock - (this.deaths.get(0) ?? this.animationClock);
     const death = deathView(deathAge, player.position.y - player.feet);
     this.camera.position.set(player.position.x, player.position.y, player.position.z);
-    if (!player.alive) this.camera.position.y = deathFeet(player, deathAge, this.sim.arena.solids,
+    if (!player.alive) this.camera.position.y = deathFeet(player, deathAge, arenaTerrainNear(this.sim.arena, player.position),
       this.sim.actors[0].verticalVelocity) + death.height;
     this.camera.rotation.set(view.pitch + (player.alive ? 0 : death.pitch), view.yaw,
       view.roll + (player.alive ? 0 : death.roll), 'YXZ');
@@ -1378,11 +1428,12 @@ export class DuelEngine {
     this.audio.updateListener(this.camera.position, view.yaw, view.pitch);
     for(const actor of snapshots) {
       const state=actor.id===0?viewWeapon:this.sim.actors[actor.id].weapon;
+      const spatial=actor.id===0||(!actor.reloading&&!this.audio.hasActiveAction(actor.id))?undefined:this.soundLocation(actor.position);
       this.audio.syncActor({id:actor.id,generation:actor.generation,equipment:actor.equipment,alive:actor.alive,
         reloading:actor.reloading,local:actor.id===0,silent:actor.reloadSilent,silentRequested:state.reload.silentRequested,reloadEmpty:state.reloadEmpty,
         reloadRemaining:Math.max(0,state.reloadUntil-this.sim.time),reloadDuration:state.reload.phaseDuration||equipmentStats(actor.equipment).reload,
         reloadPhase:state.reloadPhase,reloadProgress:state.reload.progress},
-        this.sim.time,this.settings.volume,actor.id===0?undefined:this.soundLocation(actor.position));
+        this.sim.time,this.settings.volume,spatial);
     }
     this.processEvents(events);
     if (this.sim.botzStats.leaks > this.arrivalsShown) {
@@ -1391,28 +1442,39 @@ export class DuelEngine {
     }
     this.audio.updateActions(this.sim.time);
     this.damageFeedback.update(this.animationClock, player.yaw);
-    const followPoint = this.followPoint.copy(followCrosshairDirection(player.yaw, player.pitch, visualRecoil))
-      .multiplyScalar(10).add(this.camera.position).project(this.camera);
-    const crosshairOffset = followCrosshairOffset(this.settings.follow ? followPoint : {x: 0, y: 0}, this.width, this.height);
-    this.crosshair.style.visibility = player.alive && !scoped && (player.equipment==='knife'||gameData.weapons[player.equipment].showCrosshair) ? '' : 'hidden';
-    this.crosshair.style.transform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    const visibility = player.alive && !scoped && (player.equipment==='knife'||gameData.weapons[player.equipment].showCrosshair) ? '' : 'hidden';
+    if (visibility !== this.crosshairVisibility) {this.crosshairVisibility = visibility; this.crosshair.style.visibility = visibility;}
+    let transform: string;
+    if (this.settings.follow) {
+      const followPoint = this.followPoint.copy(followCrosshairDirection(player.yaw, player.pitch, visualRecoil))
+        .multiplyScalar(10).add(this.camera.position).project(this.camera);
+      const crosshairOffset = followCrosshairOffset(followPoint, this.width, this.height);
+      transform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    } else {
+      const crosshairOffset = followCrosshairOffset({x: 0, y: 0}, this.width, this.height);
+      transform = `translate(${crosshairOffset.x}px, ${crosshairOffset.y}px)`;
+    }
+    if (transform !== this.crosshairTransform) {this.crosshairTransform = transform; this.crosshair.style.transform = transform;}
     // The dynamic gap is the live accuracy cone (penalty, movement, air, spread)
     // projected to the screen, as the game's HUD does, not a speed heuristic.
+    let gap = '0px';
     if (this.settings.crosshair.dynamic) {
       const stats = viewWeapon.actions.stats, command = this.sim.actors[0].command;
       const cone = viewWeapon.recovery.inaccuracy(speed / (stats.speed * UNIT), !!command.walk,
         !(player.grounded ?? true), (player.verticalVelocity ?? 0) / UNIT);
-      this.crosshair.style.setProperty('--motion-gap',
-        `${dynamicCrosshairGap({inaccuracy: cone, spread: stats.spread}, this.height, VERTICAL_FOV)}px`);
-    } else this.crosshair.style.setProperty('--motion-gap', '0px');
+      gap = `${dynamicCrosshairGap({inaccuracy: cone, spread: stats.spread}, this.height, VERTICAL_FOV)}px`;
+    }
+    if (gap !== this.crosshairGap) {this.crosshairGap = gap; this.crosshair.style.setProperty('--motion-gap', gap);}
     this.shotEffects.update(this.animationClock); this.viewFlashes.update(this.animationClock);
     this.blood.update(this.animationClock, this.camera, this.renderer);
     this.renderer.setViewport(0, 0, this.width, this.height);
     this.renderer.autoClear = true; this.renderer.render(this.scene, this.camera);
-    this.renderer.autoClear = false; this.renderer.clearDepth();
-    const viewport = viewmodelViewport(this.width, this.height);
-    this.renderer.setViewport(viewport.x, viewport.y, viewport.width, viewport.height);
-    this.renderer.render(this.viewScene, this.viewCamera);
+    if (this.viewRoot.visible || this.viewFlashes.active) {
+      this.renderer.autoClear = false; this.renderer.clearDepth();
+      const viewport = viewmodelViewport(this.width, this.height);
+      this.renderer.setViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+      this.renderer.render(this.viewScene, this.viewCamera);
+    }
     for (const actor of snapshots) if (actor.alive) actor.hitboxes = this.hitboxPoses.get(actor.id)?.capture();
     this.sim.present(snapshots);
     const oldResolution = this.metrics.adaptive;
@@ -1421,7 +1483,7 @@ export class DuelEngine {
       if (oldResolution !== this.metrics.adaptive) this.resize();
     }
     if (events.some(event => event.kind === 'hit' || event.kind === 'round') || timestamp - this.statusAt > 100) {
-      this.statusAt = timestamp; this.report();
+      this.statusAt = timestamp; this.report(snapshots);
     }
   }
 

@@ -267,4 +267,19 @@ describe('corpse rig on the native skeleton', () => {
     expect(f.animator.flinching).toBe(false); expect(spine.quaternion.x).toBeCloseTo(0, 6);
     f.animator.dispose();
   });
+  it('resets a collapsed ragdoll back to alive locomotion in place for fast respawn', () => {
+    const f = limbFixture(), a = actor();
+    const restHeadY = f.model.getObjectByName('head_0')!.getWorldPosition(new THREE.Vector3()).y;
+    f.animator.update(a, 0);
+    a.alive = false; a.deathDirection = {x: 0, y: 0, z: 1}; a.deathImpulse = 2.5;
+    f.animator.setDeathWorld({floor: 0, boxes: []});
+    for (let n = 0; n < 90; n++) f.animator.update(a, 1 / 60);
+    expect(f.model.getObjectByName('head_0')!.getWorldPosition(new THREE.Vector3()).y).toBeLessThan(restHeadY - .5);
+    f.animator.reset(0);
+    a.alive = true; a.generation = 2;
+    f.animator.update(a, 1 / 60);
+    f.model.updateWorldMatrix(true, true);
+    expect(f.model.getObjectByName('head_0')!.getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(restHeadY, 4);
+    f.animator.dispose();
+  });
 });

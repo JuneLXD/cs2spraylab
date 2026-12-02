@@ -27,7 +27,11 @@ export class RangeAudio {
   private manifest?: Promise<void>;
   private common?: Promise<void>;
   private previous = new Map<string, number>();
-  private listenerPose = '';
+  private listenerQx = NaN;
+  private listenerQy = NaN;
+  private listenerQz = NaN;
+  private listenerQYaw = NaN;
+  private listenerQPitch = NaN;
   private listenerPosition: Vec = {x: 0, y: 0, z: 0};
   private master?: DynamicsCompressorNode;
   private voiceCleanup = new Map<AudioBufferSourceNode, () => void>();
@@ -117,11 +121,13 @@ export class RangeAudio {
     if (buffer) this.buffers.set(weapon, buffer);
   }
   updateListener(position: Vec, yaw: number, pitch: number) {
-    this.listenerPosition = {...position};
+    this.listenerPosition.x = position.x; this.listenerPosition.y = position.y; this.listenerPosition.z = position.z;
     if (!this.context || this.disposed) return;
-    const pose = `${position.x.toFixed(3)},${position.y.toFixed(3)},${position.z.toFixed(3)},${yaw.toFixed(4)},${pitch.toFixed(4)}`;
-    if (pose === this.listenerPose) return;
-    this.listenerPose = pose; positionListener(this.context, position, yaw, pitch);
+    const qx = Math.round(position.x * 1000), qy = Math.round(position.y * 1000), qz = Math.round(position.z * 1000);
+    const qYaw = Math.round(yaw * 10000), qPitch = Math.round(pitch * 10000);
+    if (qx === this.listenerQx && qy === this.listenerQy && qz === this.listenerQz && qYaw === this.listenerQYaw && qPitch === this.listenerQPitch) return;
+    this.listenerQx = qx; this.listenerQy = qy; this.listenerQz = qz; this.listenerQYaw = qYaw; this.listenerQPitch = qPitch;
+    positionListener(this.context, position, yaw, pitch);
   }
   private monoBuffer(buffer: AudioBuffer) {
     if (buffer.numberOfChannels === 1) return buffer;
@@ -319,6 +325,7 @@ export class RangeAudio {
     }
     return played;
   }
+  hasActiveAction(id: string | number) {return this.actionSounds.hasActive(id);}
   cancelAction(id: string | number) {this.actionSounds.cancel(id);}
   removeActor(id: string | number) {this.actionSounds.remove(id); this.actorSounds.delete(id);}
   playScope(equipment: string, entering: boolean, volume: number, spatial?: SpatialSound) {

@@ -79,21 +79,27 @@ export class MuzzleFlashes {
     slot.velocity.set(0,0,1).applyQuaternion(this.rotation).multiplyScalar(110*FX_UNIT);
     // Convert a direction to this scene's coordinates without applying translation.
     parentInverseDirection(this.parent,slot.velocity);
+    this.activeCount = Math.max(this.activeCount, 1);
   }
   private place(index:number) {
     const anchor=this.slots[index].anchor;if(!anchor)return;
     anchor.getWorldPosition(this.point);this.parent.worldToLocal(this.point);
     this.sprites[index].position.copy(this.point);this.glows[index].position.copy(this.point);
   }
+  private activeCount = 0;
+  get active() {return this.activeCount > 0;}
   update(now:number) {
+    if (!this.activeCount) {this.frame++; return;}
+    let visible = 0;
     for(let i=0;i<this.slots.length;i++) {
       const slot=this.slots[i],age=Math.max(0,now-slot.time),first=this.frame===slot.born;
       const flame=this.sprites[i],glow=this.glows[i],smoke=this.smoke[i];
       if(flame.visible) {
         if(age>=slot.life&&!first) {flame.visible=false;glow.visible=false;slot.anchor=undefined;}
-        else {this.place(i);flame.material.opacity=slot.alpha*(first?1:Math.min(1,(slot.life-age)/slot.fade));}
+        else {this.place(i);flame.material.opacity=slot.alpha*(first?1:Math.min(1,(slot.life-age)/slot.fade));visible++;}
       }
       if(glow.visible&&!first&&age>=.002)glow.visible=false;
+      if(glow.visible) visible++;
       if(smoke.visible) {
         if(age>=native.smoke.life&&!first)smoke.visible=false;
         else {
@@ -102,12 +108,14 @@ export class MuzzleFlashes {
           smoke.position.y+=20*FX_UNIT*t*t;
           smoke.scale.setScalar(slot.size*.7*(1+2*t/native.smoke.life));
           smoke.material.opacity=slot.smokeAlpha*Math.max(0,Math.min(1,(native.smoke.life-t)/native.smoke.fade));
+          visible++;
         }
       }
     }
+    this.activeCount = visible;
     this.frame++;
   }
-  clear(){for(const collection of [this.sprites,this.glows,this.smoke])for(const sprite of collection)sprite.visible=false;for(const slot of this.slots)slot.anchor=undefined;}
+  clear(){for(const collection of [this.sprites,this.glows,this.smoke])for(const sprite of collection)sprite.visible=false;for(const slot of this.slots)slot.anchor=undefined;this.activeCount=0;}
   dispose(){for(const collection of [this.sprites,this.glows,this.smoke])for(const sprite of collection){sprite.removeFromParent();sprite.material.dispose();}
     for(const texture of new Set(this.textures))texture.dispose();this.clear();}
 }
@@ -134,6 +142,7 @@ export class ShotEffects {
   private origin = new THREE.Vector3();
   private tip = new THREE.Vector3();
   private impactUntil: Float64Array;
+  private activeImpacts = 0;
   private nextTrace = 0; private nextImpact = 0; private frame = 0;
   private matrix = new THREE.Matrix4();
   private scale = new THREE.Vector3();
@@ -192,6 +201,7 @@ export class ShotEffects {
   }
   impact(point: THREE.Vector3, size: number, color: THREE.Color, now: number) {
     const index = this.nextImpact; this.nextImpact = (index + 1) % this.impactUntil.length;
+    if (!this.impactUntil[index]) this.activeImpacts++;
     this.matrix.compose(point, this.rotation, this.scale.setScalar(size));
     this.impacts.setMatrixAt(index, this.matrix); this.impacts.setColorAt(index, color);
     this.impacts.instanceMatrix.needsUpdate = true; this.impacts.instanceColor!.needsUpdate = true;
@@ -220,21 +230,25 @@ export class ShotEffects {
     this.writeColor(index,this.segment.alpha);
   }
   update(now: number) {
-    let visible = false;
-    for (let i = 0; i < this.capacity; i++) if (this.traceUntil[i]) {
-      const remaining = this.traceUntil[i] - now;
-      if (remaining <= 0 && this.frame > this.traceBorn[i]) {this.traceUntil[i] = 0; this.writeColor(i, 0);}
-      else {visible = true;
-        if(this.profiles[i]) {
-          // Preserve a visible first presentation even if an entire native trail elapsed between frames.
-          const age=now-this.traceStart[i],first=this.frame===this.traceBorn[i];
-          this.placeTrace(i,first?Math.max(Math.min(this.traceLife[i]*.5,1/240),Math.min(age,this.traceLife[i]*.9)):age);
-        } else this.writeColor(i,Math.max(.15,remaining/this.traceLife[i])*.7);
+    if (this.tracers.visible) {
+      let visible = false;
+      for (let i = 0; i < this.capacity; i++) if (this.traceUntil[i]) {
+        const remaining = this.traceUntil[i] - now;
+        if (remaining <= 0 && this.frame > this.traceBorn[i]) {this.traceUntil[i] = 0; this.writeColor(i, 0);}
+        else {visible = true;
+          if(this.profiles[i]) {
+            // Preserve a visible first presentation even if an entire native trail elapsed between frames.
+            const age=now-this.traceStart[i],first=this.frame===this.traceBorn[i];
+            this.placeTrace(i,first?Math.max(Math.min(this.traceLife[i]*.5,1/240),Math.min(age,this.traceLife[i]*.9)):age);
+          } else this.writeColor(i,Math.max(.15,remaining/this.traceLife[i])*.7);
+        }
       }
+      this.tracers.visible = this.beams.visible = visible;
     }
-    this.tracers.visible = this.beams.visible = visible;
-    for (let i = 0; i < this.impacts.count; i++) if (this.impactUntil[i] && now >= this.impactUntil[i]) {
-      this.impactUntil[i] = 0; this.matrix.makeScale(0, 0, 0); this.impacts.setMatrixAt(i, this.matrix); this.impacts.instanceMatrix.needsUpdate = true;
+    if (this.activeImpacts > 0) {
+      for (let i = 0; i < this.impacts.count; i++) if (this.impactUntil[i] && now >= this.impactUntil[i]) {
+        this.impactUntil[i] = 0; this.activeImpacts--; this.matrix.makeScale(0, 0, 0); this.impacts.setMatrixAt(i, this.matrix); this.impacts.instanceMatrix.needsUpdate = true;
+      }
     }
     this.flashes.update(now); this.discharges.update(now);this.surfaces.update(now); this.frame++;
   }
@@ -243,7 +257,7 @@ export class ShotEffects {
     this.matrix.makeScale(0, 0, 0);
     for (let i = 0; i < this.capacity; i++) this.beams.setMatrixAt(i, this.matrix);
     this.beams.instanceMatrix.needsUpdate = true;
-    this.tracers.visible = this.beams.visible = false; this.impacts.count = 0; this.impactUntil.fill(0);
+    this.tracers.visible = this.beams.visible = false; this.impacts.count = 0; this.impactUntil.fill(0); this.activeImpacts = 0;
     this.nextTrace = this.nextImpact = 0; this.flashes.clear();
     this.discharges.clear();this.surfaces.clear();
   }
@@ -290,6 +304,7 @@ export class ElectricDischarges {
     this.colors.needsUpdate=true;
   }
   update(now:number) {
+    if (!this.wires.visible) {this.frame++; return;}
     let visible=false;
     for(let slot=0;slot<8;slot++)if(this.until[slot]) {
       const left=this.until[slot]-now;

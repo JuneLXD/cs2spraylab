@@ -15,6 +15,7 @@ import type {DuelHandle, DuelMenuStatus} from './duel/DuelStage';
 import {SettingsScreen} from './ui/screens/SettingsScreen';
 import {CrosshairView} from './ui/CrosshairView';
 import {AmmoBlock, EscHint, ScoreBar, ScoreCell, StatBlock, WeaponSlotList} from './hud/Hud';
+import {sameVisibleRangeStatus} from './hud/status-compare';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Activity, ArrowLeft, ArrowRight, ArrowUp, Check, Eye, Pause, Play, RotateCcw, ScanLine, Shield, Target, X} from 'lucide-react';
 import {Crosshair, defaults, gameData, isDuelEngineMode, loadSettings, loadoutWeapon, MeasuredProfile, migrateMode, Mode, modeNames, parseProfile, saveSettings, Settings, Weapon, weaponNames} from './config';
@@ -22,7 +23,7 @@ import {RangeEngine, RangeStatus} from './engine';
 import {Result} from './simulation';
 import {loadAttempts} from '../lib/storage';
 import {markSetupHintSeen, needsSetupHint} from './onboarding';
-import {equipmentIds, equipmentNames} from './equipment';
+import {equipmentIds, equipmentNames, type Slot} from './equipment';
 import {isDrillMode, readDrillMetrics} from './drills';
 import {DrillPanel} from './DrillPanel';
 import {makeRepFeedback, type RepFeedback} from './rep-feedback';
@@ -70,8 +71,15 @@ export default function RangeApp() {
   const duelConfig = useDuelConfig('duel'), deathmatchConfig = useDuelConfig('deathmatch'), botzConfig = useBotzConfig('botz'), reflexConfig = useBotzConfig('reflex'), redlineConfig = useBotzConfig('redline'), blitzConfig = useBlitzConfig();
   const selectedBotz = settings.mode === 'reflex' ? reflexConfig : settings.mode === 'redline' ? redlineConfig : botzConfig;
   const selectedDuel = settings.mode === 'deathmatch' ? deathmatchConfig : duelConfig;
-  const setupSummary = drillSetupSummary(settings, selectedBotz.config, selectedDuel.config, blitzConfig.config);
+  const setupSummary = useMemo(() => drillSetupSummary(settings, selectedBotz.config, selectedDuel.config, blitzConfig.config),
+    [settings, selectedBotz.config, selectedDuel.config, blitzConfig.config]);
   const setupRef = useRef(setupSummary); setupRef.current = setupSummary;
+  const reportRangeStatus = useCallback((next: RangeStatus) => {
+    setStatus(prev => sameVisibleRangeStatus(prev, next, settingsRef.current.mode, settingsRef.current.popHideHud) ? prev : next);
+  }, []);
+  const onRangeEquip = useCallback((slot: Slot) => {void engine.current?.equip(slot);}, []);
+  const onRangePause = useCallback(() => engine.current?.pause(), []);
+  const onRangeReload = useCallback(() => engine.current?.sim.reload(), []);
   const [hasSession, setHasSession] = useState(false);
   const starting = useRef(false);
   const [completed, setCompleted] = useState<{status: DuelStatus; mode: Mode; setup: string}>();
@@ -144,7 +152,7 @@ export default function RangeApp() {
     if (isDuelEngineMode(settings.mode) || settings.mode === 'hearing') {engine.current = undefined; return;}
     let range: RangeEngine;
     try {
-      range = new RangeEngine(host.current!, setStatus, settingsRef.current, follow.current!, hitmarker.current!, setError, progression);
+      range = new RangeEngine(host.current!, reportRangeStatus, settingsRef.current, follow.current!, hitmarker.current!, setError, progression);
       range.onConsole = consoleCommand;
       engine.current = range;
       range.sim.attempts = results.length;
@@ -234,7 +242,8 @@ export default function RangeApp() {
   }, [profiles, settings.weapon]);
   const exportFrames = useCallback(() => stage.current?.querySelector<HTMLButtonElement>('.performance-meter')?.click(), []);
   const exportSession = useCallback(() => download('spraylab-session.json', {settings, results, legacy, profiles}), [settings, results, legacy, profiles]);
-  const navigation = <TopNav screen={panel === 'weapons' ? 'loadout' : panel === 'history' ? 'session' : screen} navigate={navigate} loadout={openLoadout} armory={openArmory} session={openHistory} settings={openSettings} changelog={openChangelog} changelogOpen={panel === 'changelog'} count={recent.length} fps={settings.showFps} volume={settings.volume} toggleFps={toggleFps} mute={mute} setVolume={setVolume} fullscreen={fullscreen} fullscreenActive={isFullscreen}/>;
+  const showNav = screen !== 'game' || panel === 'weapons' || panel === 'history';
+  const navigation = showNav ? <TopNav screen={panel === 'weapons' ? 'loadout' : panel === 'history' ? 'session' : screen} navigate={navigate} loadout={openLoadout} armory={openArmory} session={openHistory} settings={openSettings} changelog={openChangelog} changelogOpen={panel === 'changelog'} count={recent.length} fps={settings.showFps} volume={settings.volume} toggleFps={toggleFps} mute={mute} setVolume={setVolume} fullscreen={fullscreen} fullscreenActive={isFullscreen}/> : null;
   return <main className="range-app">
     <section ref={stage} data-screen={screen} className={`range-stage sl-stage${screen !== 'game' || panel ? ' sl-menu-open' : ''}${settings.mode === 'pop' && settings.popHideHud ? ' sl-hud-hidden' : ''}${isDuelEngineMode(settings.mode) ? ' duel-stage' : isDrillMode(settings.mode) ? ' with-drill' : ''}`} aria-label="Practice range">
       <AchievementNotification controller={progression} onOpenAchievements={()=>{setPanel(null);setAchievementRequest(true);}}/>
@@ -249,7 +258,7 @@ export default function RangeApp() {
       {settings.mode === 'transfer' && settings.transferRule === 'kill' && <div className="transfer-health" aria-label="Transfer target health">
         {(status.targetHealth ?? [100,100]).map((health, i) => <span key={i} className={health === 0 ? 'down' : ''}>{i ? 'B' : 'A'} <b>{health === 0 ? 'DOWN' : `${Math.ceil(health)} HP`}</b></span>)}
       </div>}
-      <WeaponSlotList settings={settings} equipped={status.equipped} slot={status.slot} profile={progressionState.profile} label="Equipped weapon" equip={slot => {void engine.current?.equip(slot);}}/>
+      <WeaponSlotList settings={settings} equipped={status.equipped} slot={status.slot} profile={progressionState.profile} label="Equipped weapon" equip={onRangeEquip}/>
       <div className="weapon-action-tools"><button className="icon-button" aria-label="Inspect weapon" title={`Inspect weapon (${keyHint(settings.keyboard, '+lookatweapon')})`} onClick={()=>engine.current?.inspect()}><Eye size={16}/></button>
         {status.equipped !== 'knife' && (gameData.weapons[status.equipped].zoomLevels > 0 || gameData.weapons[status.equipped].hasBurst || gameData.weapons[status.equipped].isRevolver) && <button className="icon-button" aria-label="Secondary weapon mode" title={`${status.equipped === 'revolver' ? 'Quick alternate shot' : 'Scope / burst mode'} (${keyHint(settings.keyboard, '+attack2')})`} onClick={()=>engine.current?.secondary()}><ScanLine size={16}/></button>}</div>
       <div className="follow-origin" ref={follow}><CrosshairView value={settings.crosshair} /></div>
@@ -260,7 +269,7 @@ export default function RangeApp() {
       <div className="hit-marker" ref={hitmarker}><X size={42} strokeWidth={3} /></div>
       {showRepFeedback&&repFeedback&&<div className={`rep-feedback${repFeedback.passed?' passed':''}`} role="status" aria-label="Rep feedback"><Check className="sl-rep-icon" size={24}/><div><b>{repFeedback.message}</b>{repFeedback.tip&&<p>{repFeedback.tip}</p>}</div></div>}
       {error && <div className="range-error" role="alert"><Shield size={24} /><p>{error}</p><button onClick={() => { setError(''); setGeneration(g => g + 1); }}><RotateCcw size={16} />Restart range</button></div>}
-      {status.active && <EscHint className="exit-hint" label="Pause range" pause={() => engine.current?.pause()}/>}
+      {status.active && <EscHint className="exit-hint" label="Pause range" pause={onRangePause}/>}
       <div className="range-hud sl-hud">
         <div className="hud-performance sl-bottom-stats">
           <StatBlock className="hud-stat" icon={Activity} value={Math.round(status.speed)} unit="u/s" label="SPEED"/>
@@ -284,7 +293,7 @@ export default function RangeApp() {
         <AmmoBlock reloadProgress={status.reloadProgress} className="hud-ammo" label={cosmeticLabel(progressionState.profile, status.equipped)} testId="ammo" compactSeparator
           ammo={status.slot === 3 ? '--' : status.remaining} reserve={status.slot !== 3 && status.equipped !== 'zeus' ? status.reserve ?? status.magazine : undefined}
           state={status.reload ? `${status.reloadSilent ? 'Silent reload' : 'Reloading'} ${status.reload.toFixed(1)} s` : status.recharge ? `Recharge ${Math.ceil(status.recharge)}s` : !status.equipReady ? 'Drawing' : status.firing ? 'Firing' : 'Ready'}
-          reload={status.active && status.slot !== 3 && status.equipped !== 'zeus' ? () => engine.current?.sim.reload() : undefined}
+          reload={status.active && status.slot !== 3 && status.equipped !== 'zeus' ? onRangeReload : undefined}
           reloadDisabled={status.remaining === status.magazine || !!status.reload || !status.reserve} reloadHint={`Reload ${equipmentNames[status.equipped]} (${keyHint(settings.keyboard, '+reload')})`}/>
       </div>
       </div>

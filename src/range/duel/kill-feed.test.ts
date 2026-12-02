@@ -15,4 +15,16 @@ describe('bounded combat kill feed',()=>{
     expect(feed.visible(10).map(entry=>entry.victim)).toEqual([8,7,6,5]);
     feed.clear();expect(feed.visible(10)).toEqual([]);
   });
+  it('reuses the visible array reference when entries and fade state have not changed',()=>{
+    const feed=new KillFeedBuffer();
+    const emptyA=feed.visible(0),emptyB=feed.visible(1);
+    expect(emptyB).toBe(emptyA);
+    feed.add(hit(true,1),'ak47',2,name);
+    const first=feed.visible(3),second=feed.visible(4);
+    expect(second).toBe(first);
+    const fading=feed.visible(7.1);
+    expect(fading).not.toBe(first);
+    expect(fading[0].fading).toBe(true);
+    expect(feed.visible(7.5)).toBe(fading);
+  });
 });

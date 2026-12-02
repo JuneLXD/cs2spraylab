@@ -18,6 +18,74 @@ export type DuelPresentationFrame = {reloadRemaining?: number; reloadDuration?: 
 export type WeaponGestureOptions = {duration?: number; crouched?: boolean; side?: 'left' | 'right'; lastShot?: boolean};
 const FLINCH_FADE = .06;
 const upperBone = (name: string) => /^(?:(?:spine_|neck_|head_|clavicle_|arm_|hand_|finger_|thumb_)|wpn(?:Pivot)?$)/.test(name);
+const PISTOL_SET = new Set<string>(pistolIds);
+const COMPASS = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'] as const;
+const WALK_RIFLE = COMPASS.map(d => `walk_${d}_rifle`);
+const RUN_RIFLE = COMPASS.map(d => `run_${d}_rifle`);
+const CROUCH_RIFLE = COMPASS.map(d => `crouch_${d}_rifle`);
+const WALK_PISTOL = COMPASS.map(d => `walk_${d}_pistol`);
+const RUN_PISTOL = COMPASS.map(d => `run_${d}_pistol`);
+const CROUCH_PISTOL = COMPASS.map(d => `crouch_${d}_pistol`);
+
+function isConstantTrack(track: THREE.KeyframeTrack) {
+  const vals = track.values, stride = track.getValueSize();
+  for (let k = stride; k < vals.length; k++) if (Math.abs(vals[k] - vals[k % stride]) > 1e-6) return false;
+  return true;
+}
+
+function isUnitScale(track: THREE.KeyframeTrack) {
+  const vals = track.values;
+  for (let k = 0; k < vals.length; k += 3) {
+    if (Math.abs(vals[k] - 1) > 1e-5 || Math.abs(vals[k + 1] - 1) > 1e-5 || Math.abs(vals[k + 2] - 1) > 1e-5) return false;
+  }
+  return true;
+}
+
+function optimizeClipTracks(clip: THREE.AnimationClip, additive: boolean, dropUnitScaleBones?: ReadonlySet<string>) {
+  const tracks: THREE.KeyframeTrack[] = [];
+  for (let i = 0; i < clip.tracks.length; i++) {
+    const track = clip.tracks[i];
+    if (track.times.length === 0) continue;
+    if (isConstantTrack(track)) {
+      const dot = track.name.lastIndexOf('.');
+      const target = dot >= 0 ? track.name.slice(0, dot) : '';
+      const prop = dot >= 0 ? track.name.slice(dot + 1) : '';
+      const vals = track.values, stride = track.getValueSize();
+      if (prop === 'scale' && dropUnitScaleBones?.has(target) &&
+        Math.abs(vals[0] - 1) < 1e-5 && Math.abs(vals[1] - 1) < 1e-5 && Math.abs(vals[2] - 1) < 1e-5) continue;
+      if (additive) {
+        if (prop === 'position' && Math.abs(vals[0]) < 1e-6 && Math.abs(vals[1]) < 1e-6 && Math.abs(vals[2]) < 1e-6) continue;
+        if (prop === 'quaternion' && Math.abs(vals[0]) < 1e-6 && Math.abs(vals[1]) < 1e-6 && Math.abs(vals[2]) < 1e-6 && Math.abs(Math.abs(vals[3]) - 1) < 1e-6) continue;
+      }
+      if (track.times.length > 1) {
+        const Ctor = track.constructor as new (name: string, times: ArrayLike<number>, values: ArrayLike<number>) => THREE.KeyframeTrack;
+        tracks.push(new Ctor(track.name, [track.times[0]], Array.from(vals.slice(0, stride))));
+        continue;
+      }
+    }
+    tracks.push(track);
+  }
+  clip.tracks = tracks;
+}
+
+const motionClipCache = new WeakMap<THREE.AnimationClip[], Map<string, Map<string, THREE.AnimationClip>>>();
+const gestureClipCache = new WeakMap<THREE.AnimationClip[], Map<string, {clips: Map<string, THREE.AnimationClip>; absolute: Set<string>}>>();
+const flinchClipCache = new WeakMap<THREE.AnimationClip[], Map<string, Map<string, THREE.AnimationClip>>>();
+const nonUnitScaleBonesCache = new WeakMap<THREE.AnimationClip[], Set<string>>();
+
+function nonUnitScaleBones(clips: THREE.AnimationClip[]) {
+  let result = nonUnitScaleBonesCache.get(clips);
+  if (result) return result;
+  result = new Set<string>();
+  for (const clip of clips) {
+    for (const track of clip.tracks) {
+      if (!track.name.endsWith('.scale')) continue;
+      if (!isUnitScale(track)) result.add(track.name.slice(0, track.name.lastIndexOf('.')));
+    }
+  }
+  nonUnitScaleBonesCache.set(clips, result);
+  return result;
+}
 export function nativeGestureClips(asset: {animations: THREE.AnimationClip[]; parser: {json: {animations?: {extras?: {additive?: boolean; additive_composed?: boolean}}[]}}}) {
   asset.animations.forEach((clip, index) => {
     const extras = asset.parser.json.animations?.[index]?.extras;
@@ -61,8 +129,15 @@ export function locomotionWeights(actor: DuelActorSnapshot, family = 'rifle',dir
 export class DuelAnimator {
   private strafeBlend=new StrafeBlend();
   readonly mixer: THREE.AnimationMixer;
+  private readonly clipMap = new Map<string, THREE.AnimationClip>();
   private readonly actions = new Map<string, THREE.AnimationAction>();
   private activeActions = new Set<THREE.AnimationAction>();
+  private readonly resolved = new Map<string, number>();
+  private readonly fallbackDir = new Float64Array(8);
+  private readonly nodes = new Set<string>();
+  private readonly unitScaleNodes = new Set<string>();
+  private readonly nodeSig: string;
+  private readonly restPose: {bone: THREE.Object3D; px: number; py: number; pz: number; qx: number; qy: number; qz: number; qw: number; sx: number; sy: number; sz: number}[] = [];
   private gaitPhase: number;
   private idleTime = 0;
   private airTime = 0;
@@ -105,99 +180,189 @@ export class DuelAnimator {
     this.gaitPhase = phase;
     this.dualGrip = new DualPistolGrip(model);
     this.mixer = new THREE.AnimationMixer(model);
-    const anchor = model.getObjectByName('wpnPivot'), hand = model.getObjectByName('hand_R');
+    const byName = new Map<string, THREE.Object3D>();
+    const nodeList: string[] = [];
+    model.traverse(node => {
+      if (node.name) {
+        if (!byName.has(node.name)) byName.set(node.name, node);
+        if (!this.nodes.has(node.name)) {this.nodes.add(node.name); nodeList.push(node.name);}
+        if (Math.abs(node.scale.x - 1) < 1e-5 && Math.abs(node.scale.y - 1) < 1e-5 && Math.abs(node.scale.z - 1) < 1e-5) {
+          this.unitScaleNodes.add(node.name);
+        }
+      }
+      if (node instanceof THREE.Bone) {
+        this.restPose.push({bone: node,
+          px: node.position.x, py: node.position.y, pz: node.position.z,
+          qx: node.quaternion.x, qy: node.quaternion.y, qz: node.quaternion.z, qw: node.quaternion.w,
+          sx: node.scale.x, sy: node.scale.y, sz: node.scale.z});
+      }
+    });
+    nodeList.sort();
+    this.nodeSig = `${nodeList.join(',')}|u${this.unitScaleNodes.size}`;
+    const anchor = byName.get('wpnPivot'), hand = byName.get('hand_R');
     if (anchor && hand) this.weaponAim = {bone: anchor, hand, position: anchor.position.clone(), quaternion: anchor.quaternion.clone()};
     for (const [name, weight] of [['spine_0', .2], ['spine_1', .3], ['spine_2', .35], ['head_0', .15]] as const) {
-      const bone = model.getObjectByName(name);
+      const bone = byName.get(name);
       if (bone) this.aimBones.push({bone, quaternion: bone.quaternion.clone(), weight});
     }
     for (const [name, radius] of [['head_0', .12], ['pelvis', .11], ['spine_2', .12],
       ['ankle_L', .055], ['ankle_R', .055], ['hand_L', .035], ['hand_R', .035]] as const) {
-      const bone = model.getObjectByName(name);
+      const bone = byName.get(name);
       if (bone) this.bodyContacts.push({bone, radius});
     }
-    const nodes = new Set<string>(); model.traverse(node => nodes.add(node.name));
-    const family = equipment && pistolIds.some(id => id === equipment) ? 'pistol' : 'rifle';
+    const family = equipment && PISTOL_SET.has(equipment) ? 'pistol' : 'rifle';
     const weaponIdle = equipment === 'hkp2000' ? 'hkp' : equipment;
-    for (const clip of clips) {
-      if (!clip.name.includes('/world/')) continue;
-      const key = clip.name.split('/').pop()!.replace(/\.\d+$/, '');
-      if (key.startsWith('gesture_') || key.startsWith('flinch_')) continue;
-      if (equipment && (key.endsWith(family === 'pistol' ? '_rifle' : '_pistol') ||
-        /^idle_(?:crouch_)?(usp|glock|hkp|p250|deagle|elite|fiveseven|tec9|cz75a|revolver)$/.test(key) &&
-        key !== `idle_${weaponIdle}` && key !== `idle_crouch_${weaponIdle}`)) continue;
-      const bound = clip.clone();
-      bound.tracks = bound.tracks.filter(track => {
-        const target = track.name.slice(0, track.name.lastIndexOf('.'));
-        return target === '' || nodes.has(target);
-      });
-      // Weapon-specific native idles are RelativeToFrame layers, not complete
-      // locomotion poses. Replacing the base pose with one leaves T-pose hands.
-      if (/^idle_(?:crouch_)?(usp|glock|hkp|p250|deagle|elite|fiveseven|tec9|cz75a|revolver)$/.test(key))
-        THREE.AnimationUtils.makeClipAdditive(bound, 0, bound);
-      const action = this.mixer.clipAction(bound);
-      action.paused = true; action.enabled = false;
-      this.actions.set(key, action);
+    const cacheKey = `${equipment ? family : 'all'}|${weaponIdle ?? ''}|${this.nodeSig}`;
+    let byKey = motionClipCache.get(clips);
+    if (!byKey) {byKey = new Map(); motionClipCache.set(clips, byKey);}
+    let prepared = byKey.get(cacheKey);
+    if (!prepared) {
+      prepared = new Map();
+      const nonUnit = nonUnitScaleBones(clips);
+      const dropUnitScale = new Set<string>();
+      for (const name of this.unitScaleNodes) if (!nonUnit.has(name)) dropUnitScale.add(name);
+      for (const clip of clips) {
+        if (!clip.name.includes('/world/')) continue;
+        const key = clip.name.split('/').pop()!.replace(/\.\d+$/, '');
+        if (key.startsWith('gesture_') || key.startsWith('flinch_')) continue;
+        if (equipment && (key.endsWith(family === 'pistol' ? '_rifle' : '_pistol') ||
+          /^idle_(?:crouch_)?(usp|glock|hkp|p250|deagle|elite|fiveseven|tec9|cz75a|revolver)$/.test(key) &&
+          key !== `idle_${weaponIdle}` && key !== `idle_crouch_${weaponIdle}`)) continue;
+        const bound = clip.clone();
+        bound.tracks = bound.tracks.filter(track => {
+          const target = track.name.slice(0, track.name.lastIndexOf('.'));
+          return target === '' || this.nodes.has(target);
+        });
+        // Weapon-specific native idles are RelativeToFrame layers, not complete
+        // locomotion poses. Replacing the base pose with one leaves T-pose hands.
+        const isWeaponIdle = /^idle_(?:crouch_)?(usp|glock|hkp|p250|deagle|elite|fiveseven|tec9|cz75a|revolver)$/.test(key);
+        if (isWeaponIdle) THREE.AnimationUtils.makeClipAdditive(bound, 0, bound);
+        optimizeClipTracks(bound, isWeaponIdle || bound.blendMode === THREE.AdditiveAnimationBlendMode, dropUnitScale);
+        prepared.set(key, bound);
+      }
+      byKey.set(cacheKey, prepared);
     }
+    for (const [key, clip] of prepared) this.clipMap.set(key, clip);
     this.addGestureClips(clips);
+  }
+
+  private actionFor(name: string): THREE.AnimationAction | undefined {
+    let action = this.actions.get(name);
+    if (action) return action;
+    const clip = this.clipMap.get(name);
+    if (!clip) return undefined;
+    action = this.mixer.clipAction(clip);
+    action.paused = true; action.enabled = false;
+    this.actions.set(name, action);
+    return action;
+  }
+
+  /** Restores the skeleton and animator to a fresh alive state so respawns reuse the bot without rebuilding it. */
+  reset(phase = this.gaitPhase) {
+    if (this.disposed) return;
+    this.gaitPhase = phase;
+    this.idleTime = 0; this.airTime = 0; this.wasAirborne = false;
+    this.deathTime = 0; this.dying = false; this.deathStart = 0; this.bakedDeath = false;
+    this.deathActions = []; this.dynamicDeath = undefined; this.deathBindings = [];
+    this.gesture = undefined; this.flinches = []; this.flinchTurn = 0; this.aimApplied = false;
+    this.strafeBlend = new StrafeBlend();
+    if (this.deathBlend) {
+      this.deathBlend.stop();
+      this.mixer.uncacheClip(this.deathBlend.getClip());
+      this.deathBlend = undefined;
+    }
+    for (const action of this.activeActions) {action.stop(); action.enabled = false;}
+    this.activeActions.clear();
+    this.mixer.stopAllAction();
+    for (let i = 0; i < this.restPose.length; i++) {
+      const r = this.restPose[i];
+      r.bone.position.set(r.px, r.py, r.pz);
+      r.bone.quaternion.set(r.qx, r.qy, r.qz, r.qw);
+      r.bone.scale.set(r.sx, r.sy, r.sz);
+    }
+    this.model.position.set(0, 0, 0);
+    this.model.rotation.set(0, 0, 0);
   }
 
   /** A separate animation-only asset may be loaded after the base actor; no mesh replacement. */
   addGestureClips(clips: THREE.AnimationClip[]) {
-    if (this.disposed) return;
-    for (const clip of clips) {
-      const name = clip.name.split('/').pop()!;
-      if (!name.startsWith('gesture_') || this.actions.has(name)) continue;
-      const bound = clip.clone();
-      bound.tracks = bound.tracks.filter(track => upperBone(track.name.slice(0, track.name.lastIndexOf('.')))
-        && !track.name.endsWith('.scale')
-        && !(track.name.endsWith('.position')&&/^(spine_|neck_|head_)/.test(track.name))
-        && !!this.model.getObjectByName(track.name.slice(0, track.name.lastIndexOf('.'))));
-      if (!bound.tracks.length) continue;
-      if (clip.blendMode !== THREE.AdditiveAnimationBlendMode) {
-        const family = name.endsWith('_elite') || /_(usp|glock|hkp2000|p250|deagle|fiveseven|tec9|cz75a|revolver)$/.test(name) ? 'pistol' : 'rifle';
-        const base = this.actions.get(`idle_${name.includes('_crouch_') ? 'crouch_' : ''}${family}`)?.getClip();
-        if (!base) continue;
-        THREE.AnimationUtils.makeClipAdditive(bound, 0, base);
-        this.absoluteGestures.add(name);
+    if (this.disposed || !clips.length) return;
+    const baseSig = `${this.nodeSig}|${this.clipMap.get('idle_rifle')?.uuid ?? ''}|${this.clipMap.get('idle_crouch_rifle')?.uuid ?? ''}|${this.clipMap.get('idle_pistol')?.uuid ?? ''}|${this.clipMap.get('idle_crouch_pistol')?.uuid ?? ''}`;
+    let byKey = gestureClipCache.get(clips);
+    if (!byKey) {byKey = new Map(); gestureClipCache.set(clips, byKey);}
+    let cached = byKey.get(baseSig);
+    if (!cached) {
+      cached = {clips: new Map(), absolute: new Set()};
+      for (const clip of clips) {
+        const name = clip.name.split('/').pop()!;
+        if (!name.startsWith('gesture_') || cached.clips.has(name)) continue;
+        const bound = clip.clone();
+        bound.tracks = bound.tracks.filter(track => {
+          const target = track.name.slice(0, track.name.lastIndexOf('.'));
+          return upperBone(target) && !track.name.endsWith('.scale')
+            && !(track.name.endsWith('.position') && /^(spine_|neck_|head_)/.test(track.name))
+            && this.nodes.has(target);
+        });
+        if (!bound.tracks.length) continue;
+        if (clip.blendMode !== THREE.AdditiveAnimationBlendMode) {
+          const family = name.endsWith('_elite') || /_(usp|glock|hkp2000|p250|deagle|fiveseven|tec9|cz75a|revolver)$/.test(name) ? 'pistol' : 'rifle';
+          const base = this.clipMap.get(`idle_${name.includes('_crouch_') ? 'crouch_' : ''}${family}`);
+          if (!base) continue;
+          THREE.AnimationUtils.makeClipAdditive(bound, 0, base);
+          cached.absolute.add(name);
+        }
+        optimizeClipTracks(bound, true);
+        cached.clips.set(name, bound);
       }
-      const action = this.mixer.clipAction(bound); action.paused = true; action.enabled = false;
-      this.actions.set(name, action);
+      byKey.set(baseSig, cached);
+    }
+    for (const [name, clip] of cached.clips) {
+      if (this.clipMap.has(name)) continue;
+      this.clipMap.set(name, clip);
+      if (cached.absolute.has(name)) this.absoluteGestures.add(name);
     }
   }
   playAction(equipment: string, action: string, options: WeaponGestureOptions = {}) {
     if (this.disposed) return false;
     if (action === 'cancel') {this.gesture = undefined; return false;}
     const requested = nativeGestureName(equipment, action, options);
-    const name = requested && this.actions.has(requested) ? requested : nativeGestureName(equipment, action);
-    const clip = name ? this.actions.get(name)?.getClip() : undefined;
+    const name = requested && this.clipMap.has(requested) ? requested : nativeGestureName(equipment, action);
+    const clip = name ? this.clipMap.get(name) : undefined;
     const duration = options.duration ?? clip?.duration ?? 0;
     if (!clip || !Number.isFinite(duration) || duration <= 0 || this.dying) return false;
     this.gesture = {name: name!, duration, elapsed: 0}; return true;
   }
   /** The native flinch pack: bind-pose rotation deltas, registered twice so a new hit can cross-fade over a running one. */
   addFlinchClips(clips: THREE.AnimationClip[]) {
-    if (this.disposed) return;
-    for (const clip of clips) {
-      const name = clip.name.split('/').pop()!;
-      if (!name.startsWith('flinch_') || this.actions.has(`${name}#0`)) continue;
-      for (const slot of [0, 1]) {
-        const bound = clip.clone(); bound.name = `${clip.name}#${slot}`;
-        bound.tracks = bound.tracks.filter(track => {
-          const target = track.name.slice(0, track.name.lastIndexOf('.'));
-          return track.name.endsWith('.quaternion') && !/^(?:root_motion|pelvis|wpn|wpnPivot)$|AIM|jiggle/.test(target) && !!this.model.getObjectByName(target);
-        });
-        if (!bound.tracks.length) break;
-        bound.blendMode = THREE.AdditiveAnimationBlendMode;
-        const action = this.mixer.clipAction(bound); action.paused = true; action.enabled = false;
-        this.actions.set(`${name}#${slot}`, action);
+    if (this.disposed || !clips.length) return;
+    let byKey = flinchClipCache.get(clips);
+    if (!byKey) {byKey = new Map(); flinchClipCache.set(clips, byKey);}
+    let cached = byKey.get(this.nodeSig);
+    if (!cached) {
+      cached = new Map();
+      for (const clip of clips) {
+        const name = clip.name.split('/').pop()!;
+        if (!name.startsWith('flinch_') || cached.has(`${name}#0`)) continue;
+        for (const slot of [0, 1]) {
+          const bound = clip.clone(); bound.name = `${clip.name}#${slot}`;
+          bound.tracks = bound.tracks.filter(track => {
+            const target = track.name.slice(0, track.name.lastIndexOf('.'));
+            return track.name.endsWith('.quaternion') && !/^(?:root_motion|pelvis|wpn|wpnPivot)$|AIM|jiggle/.test(target) && this.nodes.has(target);
+          });
+          if (!bound.tracks.length) break;
+          bound.blendMode = THREE.AdditiveAnimationBlendMode;
+          optimizeClipTracks(bound, true);
+          cached.set(`${name}#${slot}`, bound);
+        }
       }
+      byKey.set(this.nodeSig, cached);
     }
+    for (const [key, clip] of cached) if (!this.clipMap.has(key)) this.clipMap.set(key, clip);
   }
   /** Plays the game's hit reaction for a body part and attack side; a new hit fades the running one out. */
   flinch(group: Hitgroup, side: FlinchSide, limb: 'left' | 'right', family: FlinchFamily = 'rifle') {
     if (this.disposed || this.dying) return false;
-    const name = flinchCandidates(group, side, limb, family).find(candidate => this.actions.has(`${candidate}#0`));
+    const name = flinchCandidates(group, side, limb, family).find(candidate => this.clipMap.has(`${candidate}#0`));
     if (!name) return false;
     const key = `${name}#${this.flinchTurn++ % 2}`;
     for (const entry of this.flinches) if (entry.fade === undefined) entry.fade = 0;
@@ -206,16 +371,25 @@ export class DuelAnimator {
     return true;
   }
   get flinching() {return this.flinches.length > 0;}
-  private flinchElapsed(key: string) {return this.flinches.find(entry => entry.key === key)?.elapsed ?? 0;}
+  private flinchElapsed(key: string) {
+    for (let i = 0; i < this.flinches.length; i++) if (this.flinches[i].key === key) return this.flinches[i].elapsed;
+    return 0;
+  }
   private advanceFlinches(dt: number, resolved: Map<string, number>) {
-    for (const entry of this.flinches) {entry.elapsed += dt; if (entry.fade !== undefined) entry.fade += dt;}
-    this.flinches = this.flinches.filter(entry => entry.elapsed < (this.actions.get(entry.key)?.getClip().duration ?? 0)
-      && (entry.fade === undefined || entry.fade < FLINCH_FADE));
-    for (const entry of this.flinches) {
-      const duration = this.actions.get(entry.key)!.getClip().duration;
-      const weight = Math.min(1, entry.elapsed / .03, (duration - entry.elapsed) / .08) * (entry.fade === undefined ? 1 : 1 - entry.fade / FLINCH_FADE);
-      if (weight > .001) resolved.set(entry.key, weight);
+    if (!this.flinches.length) return;
+    let write = 0;
+    for (let i = 0; i < this.flinches.length; i++) {
+      const entry = this.flinches[i];
+      entry.elapsed += dt;
+      if (entry.fade !== undefined) entry.fade += dt;
+      const duration = this.clipMap.get(entry.key)?.duration ?? 0;
+      if (entry.elapsed < duration && (entry.fade === undefined || entry.fade < FLINCH_FADE)) {
+        this.flinches[write++] = entry;
+        const weight = Math.min(1, entry.elapsed / .03, (duration - entry.elapsed) / .08) * (entry.fade === undefined ? 1 : 1 - entry.fade / FLINCH_FADE);
+        if (weight > .001) resolved.set(entry.key, weight);
+      }
     }
+    this.flinches.length = write;
   }
   setDeathWorld(world?: DeathWorld) {this.deathWorld = world;}
 
@@ -230,56 +404,103 @@ export class DuelAnimator {
       if (this.weaponAim) {this.weaponAim.bone.position.copy(this.weaponAim.position); this.weaponAim.bone.quaternion.copy(this.weaponAim.quaternion);}
     }
     this.aimApplied = false;
-    const family = pistolIds.some(id => id === actor.equipment) && this.actions.has('idle_pistol') ? 'pistol' : 'rifle';
-    const {weights, speed, authoredSpeed} = locomotionWeights(actor, family,this.strafeBlend.sample(actor,dt));
-    const suffix = actor.equipment === 'hkp2000' ? 'hkp' : actor.equipment;
-    if (family === 'pistol' && !this.actions.has(`gesture_idle_${actor.equipment}`)) for (const idle of ['idle', 'idle_crouch']) {
-      const name = `${idle}_${suffix}`, duck = stanceCurve(actor.duckAmount);
-      if (this.actions.has(name)) weights.set(name, idle === 'idle' ? 1 - duck : duck);
+    const isPistol = PISTOL_SET.has(actor.equipment) && this.clipMap.has('idle_pistol');
+    const family = isPistol ? 'pistol' : 'rifle';
+    const speed = Math.hypot(actor.velocity.x, actor.velocity.z);
+    const cosYaw = Math.cos(actor.yaw), sinYaw = Math.sin(actor.yaw);
+    const localX = actor.velocity.x * cosYaw - actor.velocity.z * sinYaw;
+    const localZ = -actor.velocity.x * sinYaw - actor.velocity.z * cosYaw;
+    const sampledDir = this.strafeBlend.sample(actor, dt);
+    let dirWeights: Float64Array;
+    if (sampledDir) dirWeights = sampledDir;
+    else {
+      dirWeights = this.fallbackDir;
+      dirWeights.fill(0);
+      if (speed > .001) {
+        const sector = ((Math.atan2(localX, localZ) / (Math.PI / 4)) + 8) % 8;
+        const low = Math.floor(sector), blend = sector - low;
+        dirWeights[low] = 1 - blend;
+        dirWeights[(low + 1) & 7] = blend;
+      } else dirWeights[0] = 1;
     }
+    const duck = stanceCurve(actor.duckAmount);
+    const moving = clamp(speed / (32 * UNIT), 0, 1);
+    const running = clamp((speed / UNIT - 136) / (225 - 136), 0, 1);
+    const authoredSpeed = ((136 + (225 - 136) * running) * (1 - duck) + 96 * duck) * UNIT;
+    const walkKeys = isPistol ? WALK_PISTOL : WALK_RIFLE;
+    const runKeys = isPistol ? RUN_PISTOL : RUN_RIFLE;
+    const crouchKeys = isPistol ? CROUCH_PISTOL : CROUCH_RIFLE;
+    const walkFactor = moving * (1 - duck) * (1 - running);
+    const runFactor = moving * (1 - duck) * running;
+    const crouchFactor = moving * duck;
     let duration = 0, motionWeight = 0;
-    for (const [name, weight] of weights) {
-      if (name.startsWith('idle') || weight < .001) continue;
-      duration += (this.actions.get(name)?.getClip().duration ?? .75) * weight;
-      motionWeight += weight;
+    for (let i = 0; i < 8; i++) {
+      const amount = dirWeights[i];
+      if (amount <= 0) continue;
+      const ww = amount * walkFactor;
+      if (ww >= .001) {duration += (this.clipMap.get(walkKeys[i])?.duration ?? .75) * ww; motionWeight += ww;}
+      const rw = amount * runFactor;
+      if (rw >= .001) {duration += (this.clipMap.get(runKeys[i])?.duration ?? .75) * rw; motionWeight += rw;}
+      const cw = amount * crouchFactor;
+      if (cw >= .001) {duration += (this.clipMap.get(crouchKeys[i])?.duration ?? .75) * cw; motionWeight += cw;}
     }
     if (motionWeight > 0) this.gaitPhase = (this.gaitPhase + dt * speed / authoredSpeed / (duration / motionWeight)) % 1;
     this.idleTime += dt;
     const airborne = !(actor.grounded ?? actor.feet < .001);
     if (airborne && !this.wasAirborne) {
       this.airTime = 0;
-      const lateral = actor.velocity.x * Math.cos(actor.yaw) - actor.velocity.z * Math.sin(actor.yaw);
-      const forward = -actor.velocity.x * Math.sin(actor.yaw) - actor.velocity.z * Math.cos(actor.yaw);
-      this.jumpClip = speed > .8 ? `jump_${Math.abs(lateral) > Math.abs(forward) ? lateral > 0 ? 'e' : 'w'
-        : forward > 0 ? 'n' : 's'}_${family}` : `jump_stand_${family}`;
+      this.jumpClip = speed > .8 ? `jump_${Math.abs(localX) > Math.abs(localZ) ? localX > 0 ? 'e' : 'w'
+        : localZ > 0 ? 'n' : 's'}_${family}` : `jump_stand_${family}`;
     }
     this.airTime += airborne ? dt : 0;
     this.wasAirborne = airborne;
-    if (airborne && this.actions.has(this.jumpClip)) {
-      weights.clear();
-      const takeoff = this.actions.get(this.jumpClip)!.getClip().duration;
-      const blend = this.actions.has(`inair_stand_${family}`) ? clamp((this.airTime - takeoff * .6) / .12, 0, 1) : 0;
-      const duck = this.actions.has(`inair_crouch_stand_${family}`) && this.actions.has(`jump_crouch_stand_${family}`)
-        ? stanceCurve(actor.duckAmount) : 0;
-      weights.set(this.jumpClip, (1 - blend) * (1 - duck)); weights.set(`inair_stand_${family}`, blend * (1 - duck));
-      weights.set(`jump_crouch_stand_${family}`, (1 - blend) * duck); weights.set(`inair_crouch_stand_${family}`, blend * duck);
-    }
-    // The baseline three-clip asset remains usable while the native library loads.
-    const resolved = new Map<string, number>();
-    for (const [name, weight] of weights) {
-      if (weight < .001) continue;
-      const fallback = name.startsWith('idle') || speed < .2 ? 'idle_rifle'
+    const resolved = this.resolved;
+    resolved.clear();
+    const addResolved = (name: string, weight: number) => {
+      if (weight < .001) return;
+      const key = this.clipMap.has(name) ? name
+        : name.startsWith('idle') || speed < .2 ? 'idle_rifle'
         : name.includes('_w_') ? 'run_w_rifle' : 'run_e_rifle';
-      const key = this.actions.has(name) ? name : fallback;
-      resolved.set(key, (resolved.get(key) ?? 0) + weight);
+      const prev = resolved.get(key);
+      resolved.set(key, prev !== undefined ? prev + weight : weight);
+    };
+    if (airborne && this.clipMap.has(this.jumpClip)) {
+      const takeoff = this.clipMap.get(this.jumpClip)!.duration;
+      const inairStand = isPistol ? 'inair_stand_pistol' : 'inair_stand_rifle';
+      const inairCrouch = isPistol ? 'inair_crouch_stand_pistol' : 'inair_crouch_stand_rifle';
+      const jumpCrouch = isPistol ? 'jump_crouch_stand_pistol' : 'jump_crouch_stand_rifle';
+      const blend = this.clipMap.has(inairStand) ? clamp((this.airTime - takeoff * .6) / .12, 0, 1) : 0;
+      const airDuck = this.clipMap.has(inairCrouch) && this.clipMap.has(jumpCrouch) ? duck : 0;
+      addResolved(this.jumpClip, (1 - blend) * (1 - airDuck));
+      addResolved(inairStand, blend * (1 - airDuck));
+      addResolved(jumpCrouch, (1 - blend) * airDuck);
+      addResolved(inairCrouch, blend * airDuck);
+    } else {
+      addResolved(isPistol ? 'idle_pistol' : 'idle_rifle', (1 - moving) * (1 - duck));
+      addResolved(isPistol ? 'idle_crouch_pistol' : 'idle_crouch_rifle', (1 - moving) * duck);
+      for (let i = 0; i < 8; i++) {
+        const amount = dirWeights[i];
+        if (amount <= 0) continue;
+        if (walkFactor > 0) addResolved(walkKeys[i], amount * walkFactor);
+        if (runFactor > 0) addResolved(runKeys[i], amount * runFactor);
+        if (crouchFactor > 0) addResolved(crouchKeys[i], amount * crouchFactor);
+      }
+      if (isPistol && !this.clipMap.has(`gesture_idle_${actor.equipment}`)) {
+        const suffix = actor.equipment === 'hkp2000' ? 'hkp' : actor.equipment;
+        const idleName = `idle_${suffix}`, crouchName = `idle_crouch_${suffix}`;
+        if (this.clipMap.has(idleName)) addResolved(idleName, 1 - duck);
+        if (this.clipMap.has(crouchName)) addResolved(crouchName, duck);
+      }
     }
     this.advanceFlinches(dt, resolved);
     const weaponIdle = `gesture_idle_${actor.equipment}`;
-    if (!airborne && this.actions.has(weaponIdle)) resolved.set(weaponIdle, 1);
-    for (const [name, action] of this.actions) {
-      const weight = resolved.get(name) ?? 0;
-      action.enabled = weight > .001;
-      if (!action.enabled) continue;
+    if (!airborne && this.clipMap.has(weaponIdle)) resolved.set(weaponIdle, 1);
+    for (const action of this.activeActions) action.enabled = false;
+    for (const [name, weight] of resolved) {
+      if (weight <= .001) continue;
+      const action = this.actionFor(name);
+      if (!action) continue;
+      action.enabled = true;
       action.setEffectiveWeight(weight);
       const length = action.getClip().duration;
       // Native idle clips can be a single pose at t=0, with no duration.
@@ -292,7 +513,7 @@ export class DuelAnimator {
       {duration: frame.reloadDuration, crouched: actor.duckAmount > .5});
     if (!actor.reloading && this.gesture?.name.includes('reload')) this.gesture = undefined;
     if (this.gesture) {
-      const gesture = this.gesture, action = this.actions.get(gesture.name)!;
+      const gesture = this.gesture, action = this.actionFor(gesture.name)!;
       gesture.elapsed = gesture.name.includes('reload') && Number.isFinite(frame.reloadProgress)
         ? clamp(frame.reloadProgress!, 0, 1) * gesture.duration
         : frame.reloadRemaining !== undefined && gesture.name.includes('reload')
@@ -315,30 +536,33 @@ export class DuelAnimator {
     }
     this.evaluatePose();
     // Authored gesture clips are native; this small spine/head pitch distribution is estimated.
-    this.model.updateWorldMatrix(true, false);
-    if (this.weaponAim) {
-      this.weaponAim.position.copy(this.weaponAim.bone.position); this.weaponAim.quaternion.copy(this.weaponAim.bone.quaternion);
-      this.weaponAim.hand.updateWorldMatrix(true, false);
-      this.handBeforeAim.copy(this.weaponAim.hand.matrixWorld).invert();
-    }
-    this.model.getWorldQuaternion(this.quaternion); this.axis.set(1, 0, 0).applyQuaternion(this.quaternion);
-    for (const value of this.aimBones) {
-      value.quaternion.copy(value.bone.quaternion);
-      value.bone.getWorldQuaternion(this.quaternion);
-      this.inverse.setFromAxisAngle(this.axis, clamp(actor.pitch, -1.15, 1.15) * value.weight * (actor.reloading ? .35 : 1));
-      this.quaternion.premultiply(this.inverse);
-      value.bone.parent?.getWorldQuaternion(this.inverse); this.inverse.invert();
-      value.bone.quaternion.copy(this.inverse.multiply(this.quaternion)); value.bone.updateWorldMatrix(false, false);
-    }
-    // Only these two chains are needed for the grip correction. The renderer
-    // updates the complete skeleton once, instead of walking it twice here.
-    this.aimApplied = true;
-    if (this.weaponAim) {
-      const {bone, hand} = this.weaponAim;
-      hand.updateWorldMatrix(true, false); bone.updateWorldMatrix(true, false);
-      this.weaponAimMatrix.copy(hand.matrixWorld).multiply(this.handBeforeAim).multiply(bone.matrixWorld);
-      if (bone.parent) this.weaponAimMatrix.premultiply(this.handBeforeAim.copy(bone.parent.matrixWorld).invert());
-      this.weaponAimMatrix.decompose(bone.position, bone.quaternion, bone.scale); bone.updateWorldMatrix(false, false);
+    if (Math.abs(actor.pitch) > 1e-6) {
+      this.model.updateWorldMatrix(true, false);
+      if (this.weaponAim) {
+        this.weaponAim.position.copy(this.weaponAim.bone.position); this.weaponAim.quaternion.copy(this.weaponAim.bone.quaternion);
+        this.weaponAim.hand.updateWorldMatrix(true, false);
+        this.handBeforeAim.copy(this.weaponAim.hand.matrixWorld).invert();
+      }
+      this.model.getWorldQuaternion(this.quaternion); this.axis.set(1, 0, 0).applyQuaternion(this.quaternion);
+      const pitchScale = clamp(actor.pitch, -1.15, 1.15) * (actor.reloading ? .35 : 1);
+      for (const value of this.aimBones) {
+        value.quaternion.copy(value.bone.quaternion);
+        value.bone.getWorldQuaternion(this.quaternion);
+        this.inverse.setFromAxisAngle(this.axis, pitchScale * value.weight);
+        this.quaternion.premultiply(this.inverse);
+        value.bone.parent?.getWorldQuaternion(this.inverse); this.inverse.invert();
+        value.bone.quaternion.copy(this.inverse.multiply(this.quaternion)); value.bone.updateWorldMatrix(false, false);
+      }
+      // Only these two chains are needed for the grip correction. The renderer
+      // updates the complete skeleton once, instead of walking it twice here.
+      this.aimApplied = true;
+      if (this.weaponAim) {
+        const {bone, hand} = this.weaponAim;
+        hand.updateWorldMatrix(true, false); bone.updateWorldMatrix(true, false);
+        this.weaponAimMatrix.copy(hand.matrixWorld).multiply(this.handBeforeAim).multiply(bone.matrixWorld);
+        if (bone.parent) this.weaponAimMatrix.premultiply(this.handBeforeAim.copy(bone.parent.matrixWorld).invert());
+        this.weaponAimMatrix.decompose(bone.position, bone.quaternion, bone.scale); bone.updateWorldMatrix(false, false);
+      }
     }
     if (actor.equipment === 'elite' && !this.gesture) this.dualGrip.update();
   }
@@ -486,14 +710,14 @@ export class DuelAnimator {
     this.deathTime = age ?? this.deathTime + dt;
     if (first) {
       const variant = deathVariant(actor);
-      const standing = this.actions.get(`death_fall_${variant}`), crouched = this.actions.get(`death_crouch_fall_${variant}`);
+      const standing = this.actionFor(`death_fall_${variant}`), crouched = this.actionFor(`death_crouch_fall_${variant}`);
       this.bakedDeath = !!standing && !!crouched;
       if (standing && crouched) {
         const duck = stanceCurve(actor.duckAmount);
         this.deathActions = [{action: standing, weight: 1 - duck}, {action: crouched, weight: duck}].filter(value => value.weight > 0);
       } else {
         const names = actor.duckAmount > .2 ? ['death_chest_b', 'death_gut_a'] : ['death_chest_a', 'death_chest_b', 'death_gut_a'];
-        const action = this.actions.get(names[actor.id % names.length]);
+        const action = this.actionFor(names[actor.id % names.length]);
         if (action) this.deathActions = [{action, weight: 1}];
       }
     }
@@ -548,6 +772,6 @@ export class DuelAnimator {
     if (this.disposed) return;
     this.disposed = true; this.gesture = undefined;
     this.mixer.stopAllAction(); this.mixer.uncacheRoot(this.model);
-    this.actions.clear(); this.activeActions.clear(); this.absoluteGestures.clear(); this.deathBindings = []; this.dynamicDeath = undefined; this.flinches = [];
+    this.clipMap.clear(); this.actions.clear(); this.activeActions.clear(); this.resolved.clear(); this.absoluteGestures.clear(); this.deathBindings = []; this.dynamicDeath = undefined; this.flinches = [];
   }
 }

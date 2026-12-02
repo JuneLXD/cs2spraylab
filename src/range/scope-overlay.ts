@@ -4,6 +4,7 @@ import type {PerspectiveCamera} from 'three';
 
 export class ScopeOverlay {
   readonly element = document.createElement('div');
+  private shown = false;
   constructor(host: HTMLElement) {
     this.element.className = 'weapon-scope'; this.element.hidden = true;
     this.element.setAttribute('aria-hidden', 'true');
@@ -14,7 +15,7 @@ export class ScopeOverlay {
     const fov = scopeVerticalFov(alive ? actions.fovAt(time) : 90);
     if (camera.fov !== fov) {camera.fov = fov; camera.updateProjectionMatrix();}
     const scoped = alive && actions.hidesViewmodel;
-    this.element.hidden = !scoped;
+    if (scoped !== this.shown) {this.shown = scoped; this.element.hidden = !scoped;}
     return scoped;
   }
   dispose() {this.element.remove();}

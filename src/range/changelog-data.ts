@@ -521,6 +521,11 @@ export const latestChanges = {
       'Range hit tests reuse the animated target vertices across entry, exit and pellet rays. Shotguns still score each pellet against the displayed model.',
       'Tracers share one muzzle position per shot. Rounds without a tracer skip its visibility checks.',
     ]},
+    {id: 'frame-performance', title: 'Smoother frames in Duel, Aim Botz, Deathmatch and Range', items: [
+      'Bot respawns reuse their character rig in place, bot animations share pruned clip templates with lazy actions, and the radar pre-bakes static map walls once instead of redrawing thousands of boxes every tick.',
+      'Imported maps skip unused scene-light shader work on baked static surfaces, actor shadows render in a single batched draw call, and solid-ray occlusion checks use a single-pass grid with early exit.',
+      'In-game HUD updates only re-render when displayed values change, and Range, Pop and scoped views skip redundant scene passes, matrix walks and DOM style writes.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 
