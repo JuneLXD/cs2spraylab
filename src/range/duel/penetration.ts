@@ -160,6 +160,38 @@ export function damageThroughSurface(remainingDamage: number, weapon: Equipment 
 type ClippableCrossing = Interval & {solid: PenetrationSolid};
 const JOIN = 1e-6, SURFACE_PAD = .005;
 
+function clipRun<T extends ClippableCrossing>(sorted: readonly T[], start: number, end: number, entry: number, exit: number,
+  hits: readonly ShotSurfaceHit[], out: T[]) {
+  if (!hits.length) return;
+  const first = sorted[start];
+  const owner = (at: number) => {
+    for (let k = start; k < end; k++) {
+      const c = sorted[k];
+      if (c.entry <= at + SURFACE_PAD && c.exit >= at - SURFACE_PAD) return c;
+    }
+    return first;
+  };
+  let depth = 0, open: {distance: number; normal: Vec} | undefined;
+  // A ray that begins inside this run starts in solid: its first stretch opens at the run's entry.
+  if (!hits[0].entering && entry < SURFACE_PAD) {open = {distance: Math.max(0, entry), normal: first.entryNormal}; depth = 1;}
+  for (let h = 0; h < hits.length; h++) {
+    const hit = hits[h];
+    if (hit.entering || !open) {
+      // A one-sided surface seen from behind is still a surface where the bullet strikes.
+      if (!open) open = hit.entering ? hit : {distance: hit.distance, normal: {x: -hit.normal.x, y: -hit.normal.y, z: -hit.normal.z}};
+      depth++;
+    } else {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) {
+        out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal, exit: hit.distance, exitNormal: hit.normal});
+        open = undefined;
+      }
+    }
+  }
+  if (open) out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal,
+    exit: Math.max(exit, open.distance + 1e-4), exitNormal: sorted[end - 1].exitNormal});
+}
+
 /**
  * Imported maps: touching voxel boxes along the ray form one run, and the native physics surfaces inside it decide
  * where solid really is (CS2 traces bullets against physics). The outward-wound surfaces are walked in order: a stretch
@@ -171,31 +203,12 @@ export function clipToShotMesh<T extends ClippableCrossing>(crossings: readonly 
   surfaces: (from: number, to: number) => readonly ShotSurfaceHit[]): T[] {
   const sorted = [...crossings].sort((a, b) => a.entry - b.entry), out: T[] = [];
   for (let i = 0; i < sorted.length;) {
+    const entry = sorted[i].entry;
     let exit = sorted[i].exit, j = i + 1;
     while (j < sorted.length && sorted[j].entry <= exit + JOIN) {exit = Math.max(exit, sorted[j].exit); j++;}
-    const run = sorted.slice(i, j), entry = run[0].entry;
-    i = j;
     const hits = surfaces(Math.max(0, entry - SURFACE_PAD), exit + SURFACE_PAD);
-    if (!hits.length) continue;
-    const owner = (at: number) => run.find(c => c.entry <= at + SURFACE_PAD && c.exit >= at - SURFACE_PAD) ?? run[0];
-    let depth = 0, open: {distance: number; normal: Vec} | undefined;
-    // A ray that begins inside this run starts in solid: its first stretch opens at the run's entry.
-    if (!hits[0].entering && entry < SURFACE_PAD) {open = {distance: Math.max(0, entry), normal: run[0].entryNormal}; depth = 1;}
-    for (const hit of hits) {
-      if (hit.entering || !open) {
-        // A one-sided surface seen from behind is still a surface where the bullet strikes.
-        if (!open) open = hit.entering ? hit : {distance: hit.distance, normal: {x: -hit.normal.x, y: -hit.normal.y, z: -hit.normal.z}};
-        depth++;
-      } else {
-        depth = Math.max(0, depth - 1);
-        if (depth === 0) {
-          out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal, exit: hit.distance, exitNormal: hit.normal});
-          open = undefined;
-        }
-      }
-    }
-    if (open) out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal,
-      exit: Math.max(exit, open.distance + 1e-4), exitNormal: run[run.length - 1].exitNormal});
+    clipRun(sorted, i, j, entry, exit, hits, out);
+    i = j;
   }
   return out;
 }
@@ -220,14 +233,13 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
   type SolidCrossing = Interval & {kind: 'surface'; solid: PenetrationSolid; surfaceId: number};
   type ActorCrossing = {kind: 'actor'; actor: PenetrationActor; entry: number; exit: number; group: Hitgroup};
   type Crossing = SolidCrossing | ActorCrossing;
-  const crossings: Crossing[] = [];
+  type Boundary = {crossing: Crossing; exit: boolean; distance: number};
+  const compareBoundary = (a: Boundary, b: Boundary) =>
+    a.distance - b.distance || Number(b.exit) - Number(a.exit) ||
+      (a.crossing.kind === 'surface' ? -1 : 1) - (b.crossing.kind === 'surface' ? -1 : 1);
   const solidCrossings: SolidCrossing[] = [];
-  forEachShotRaySolid(origin, direction, arena.solids, range, (solid, surfaceId) => {
-    const interval = raySolidInterval(origin, direction, solid);
-    if (interval && interval.entry <= range) solidCrossings.push({...interval, kind: 'surface', solid, surfaceId});
-  });
   const mesh = shotMeshFor(arena.workshop?.name);
-  crossings.push(...(mesh ? clipToShotMesh(solidCrossings, (from, to) => shotHits(mesh, origin, direction, from, to)) : solidCrossings));
+  const boundaries: Boundary[] = [];
   for (const actor of actors) {
     if (!actor.alive || actor.id === request.shooterId) continue;
     const interval = request.physicalActorIntervals === undefined ? actorInterval(origin, direction, actor, range)
@@ -235,22 +247,30 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
     if (interval) {
       if(!Number.isFinite(interval.entry)||!Number.isFinite(interval.exit)||interval.entry<0||interval.exit<interval.entry)
         throw new RangeError('Physical actor intervals require ordered finite metre distances');
-      if(interval.entry<=range)crossings.push({...interval, kind: 'actor', actor});
+      if (interval.entry <= range) {
+        const crossing: ActorCrossing = {...interval, kind: 'actor', actor};
+        boundaries.push({crossing, exit: false, distance: crossing.entry});
+        if (crossing.exit <= range) boundaries.push({crossing, exit: true, distance: crossing.exit});
+      }
     }
   }
-  const boundaries = crossings.flatMap(crossing => ([{crossing, exit: false, distance: crossing.entry},
-    {crossing, exit: true, distance: crossing.exit}])).filter(b => b.distance <= range)
-    .sort((a, b) => a.distance - b.distance || Number(b.exit) - Number(a.exit) ||
-      (a.crossing.kind === 'surface' ? -1 : 1) - (b.crossing.kind === 'surface' ? -1 : 1));
+  if (boundaries.length > 1) boundaries.sort(compareBoundary);
+  let head = 0, consumed = 0, dirty = false;
+  const clippedScratch: SolidCrossing[] = [];
+  const insertBoundary = (item: Boundary) => {
+    let pos = boundaries.length;
+    while (pos > head && compareBoundary(boundaries[pos - 1], item) > 0) pos--;
+    boundaries.splice(pos, 0, item);
+  };
   const contacts: BulletRayResult['contacts'] = [], surfaces: SurfaceContact[] = [], hits: PenetratingActorHit[] = [];
   let damage = stats.damage, distance = 0, penetrations = 0, stopped: BulletRayResult['stopped'] = 'range';
   const travel = (to: number) => {
     damage *= Math.pow(stats.rangeModifier, Math.max(0, to - distance) / (500 * UNIT));
     distance = to;
   };
-  for (const boundary of boundaries) {
+  const stepBoundary = (boundary: Boundary): boolean => {
     travel(boundary.distance);
-    if (damage < 1) {stopped = 'damage'; break;}
+    if (damage < 1) {stopped = 'damage'; return false;}
     const crossing = boundary.crossing, thickness = crossing.exit - crossing.entry;
     if (crossing.kind === 'surface') {
       const material = materialOf(crossing.solid);
@@ -259,22 +279,22 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
         point: pointOnRay(origin, direction, distance), distance,
         normal: {...(boundary.exit ? crossing.exitNormal : crossing.entryNormal)}, thickness, residualDamage: damage, penetrations};
       surfaces.push(contact); contacts.push(contact);
-      if (boundary.exit) continue;
-      if (penetrations >= maxPenetrations) {stopped = 'penetration-limit'; break;}
+      if (boundary.exit) return true;
+      if (penetrations >= maxPenetrations) {stopped = 'penetration-limit'; return false;}
       const properties = effectiveMaterial(material, thickness);
       if (distance > 3000 * UNIT || crossing.solid.penetrable === false ||
-        thickness > (crossing.solid.maxPenetrationThickness ?? Infinity)) {stopped = 'surface'; break;}
+        thickness > (crossing.solid.maxPenetrationThickness ?? Infinity)) {stopped = 'surface'; return false;}
       const loss = penetrationLoss(damage, thickness, power, crossing.solid.penetrationModifier ?? properties.modifier,
         crossing.solid.damageLoss ?? properties.damageLoss);
-      if (loss >= damage) {stopped = 'surface'; break;}
+      if (loss >= damage) {stopped = 'surface'; return false;}
       damage -= loss;
-      if (damage < 1) {stopped = 'damage'; break;}
+      if (damage < 1) {stopped = 'damage'; return false;}
       penetrations++;
     } else {
       if (boundary.exit) {
         contacts.push({kind: 'flesh-exit', actorId: crossing.actor.id,
           point: pointOnRay(origin, direction, distance), distance, residualDamage: damage, penetrations});
-        continue;
+        return true;
       }
       const side = request.shooterSide ?? actors.find(a => a.id === request.shooterId)?.side;
       const friendly = side !== undefined && crossing.actor.side === side;
@@ -283,15 +303,82 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
         exitPoint: pointOnRay(origin, direction, crossing.exit), thickness, friendly, residualDamage: damage, penetrations,
         ...(friendly ? {healthDamage: 0, armorDamage: 0} : actorDamage(damage, stats, crossing.group, crossing.actor))};
       hits.push(hit); contacts.push(hit);
-      if (penetrations >= maxPenetrations) {stopped = 'penetration-limit'; break;}
+      if (penetrations >= maxPenetrations) {stopped = 'penetration-limit'; return false;}
       const modifier = friendly ? request.friendlyFleshPenetration ?? penetrationMaterials.flesh.modifier : penetrationMaterials.flesh.modifier;
       const loss = penetrationLoss(damage, thickness, power, modifier, penetrationMaterials.flesh.damageLoss);
-      if (distance > 3000 * UNIT || loss >= damage) {stopped = 'flesh'; break;}
+      if (distance > 3000 * UNIT || loss >= damage) {stopped = 'flesh'; return false;}
       damage -= loss;
-      if (damage < 1) {stopped = 'damage'; break;}
+      if (damage < 1) {stopped = 'damage'; return false;}
       penetrations++;
     }
-  }
+    return true;
+  };
+  const sortUnconsumed = () => {
+    if (!dirty || solidCrossings.length - consumed <= 1) {dirty = false; return;}
+    // Insertion sort on the small unconsumed tail (typically 1-8 boxes per DDA step).
+    for (let i = consumed + 1; i < solidCrossings.length; i++) {
+      const item = solidCrossings[i];
+      let k = i;
+      while (k > consumed && solidCrossings[k - 1].entry > item.entry) {solidCrossings[k] = solidCrossings[k - 1]; k--;}
+      solidCrossings[k] = item;
+    }
+    dirty = false;
+  };
+  const drainTo = (horizon: number, finalizeAll: boolean): boolean => {
+    if (mesh) {
+      if (consumed < solidCrossings.length) {
+        sortUnconsumed();
+        while (consumed < solidCrossings.length) {
+          const entry = solidCrossings[consumed].entry;
+          let exit = solidCrossings[consumed].exit, j = consumed + 1;
+          while (j < solidCrossings.length && solidCrossings[j].entry <= exit + JOIN) {exit = Math.max(exit, solidCrossings[j].exit); j++;}
+          // Wait for later DDA columns if an unvisited solid (entry >= horizon) could still extend this run.
+          if (!finalizeAll && exit + JOIN >= horizon) break;
+          const runHits = shotHits(mesh, origin, direction, Math.max(0, entry - SURFACE_PAD), exit + SURFACE_PAD);
+          if (runHits.length) {
+            clippedScratch.length = 0;
+            clipRun(solidCrossings, consumed, j, entry, exit, runHits, clippedScratch);
+            for (let k = 0; k < clippedScratch.length; k++) {
+              const crossing = clippedScratch[k];
+              if (crossing.entry <= range) insertBoundary({crossing, exit: false, distance: crossing.entry});
+              if (crossing.exit <= range) insertBoundary({crossing, exit: true, distance: crossing.exit});
+            }
+          }
+          consumed = j;
+        }
+      }
+      const nextUnfinalized = consumed < solidCrossings.length ? Math.min(solidCrossings[consumed].entry, horizon) : horizon;
+      const safeLimit = finalizeAll ? Infinity : nextUnfinalized - SURFACE_PAD;
+      while (head < boundaries.length && boundaries[head].distance < safeLimit) {
+        if (!stepBoundary(boundaries[head++])) return false;
+      }
+    } else {
+      if (consumed < solidCrossings.length) {
+        for (let i = consumed; i < solidCrossings.length; i++) {
+          const crossing = solidCrossings[i];
+          if (crossing.entry <= range) insertBoundary({crossing, exit: false, distance: crossing.entry});
+          if (crossing.exit <= range) insertBoundary({crossing, exit: true, distance: crossing.exit});
+        }
+        consumed = solidCrossings.length;
+      }
+      const safeLimit = finalizeAll ? Infinity : horizon;
+      while (head < boundaries.length && boundaries[head].distance < safeLimit) {
+        if (!stepBoundary(boundaries[head++])) return false;
+      }
+    }
+    return true;
+  };
+  forEachShotRaySolid(origin, direction, arena.solids, range, (solid, surfaceId) => {
+    const interval = raySolidInterval(origin, direction, solid);
+    if (interval && interval.entry <= range) {
+      solidCrossings.push({...interval, kind: 'surface', solid, surfaceId});
+      dirty = true;
+    }
+  }, entered => {
+    if (consumed >= solidCrossings.length && head >= boundaries.length) return true;
+    return drainTo(entered, false);
+  });
+  if (stopped === 'range') drainTo(Infinity, true);
   if (stopped === 'range') travel(range);
   return {contacts, surfaces, hits, direction, endPoint: pointOnRay(origin, direction, distance),
     distance, residualDamage: damage, penetrations, stopped};

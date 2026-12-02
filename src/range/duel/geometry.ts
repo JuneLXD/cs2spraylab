@@ -280,9 +280,11 @@ export type RayIndexSolid = {
   shotBlocking?: boolean; shape?: {kind: 'ramp'; axis: 'x' | 'z'; highSide: -1 | 1}; interaction?: unknown;
 };
 
-/** Visits every shot-blocking solid whose AABB intersects the ray up to `maxDistance` (indexed on large static maps). */
+/** Visits every shot-blocking solid whose AABB intersects the ray up to `maxDistance` (indexed on large static maps).
+ * When `onAdvance` is provided on indexed maps, it is called after each DDA column with the next column's entry
+ * distance; returning `false` stops traversal early (every solid with `entry < entered` has already been visited). */
 export function forEachShotRaySolid<T extends RayIndexSolid>(origin: Vec, direction: Vec, solids: readonly T[],
-  maxDistance: number, visitor: (solid: T, surfaceId: number) => void) {
+  maxDistance: number, visitor: (solid: T, surfaceId: number) => void, onAdvance?: (entered: number) => boolean) {
   if (!validRay(origin, direction, maxDistance)) return;
   const index = rayIndexForSolids(solids);
   if (!index) {
@@ -334,6 +336,7 @@ export function forEachShotRaySolid<T extends RayIndexSolid>(origin: Vec, direct
       if (Number.isFinite(entry)) visitor(solids[i], i);
     }
     if (nextX < nextZ) {entered = nextX; nextX += deltaX; column += stepX;} else {entered = nextZ; nextZ += deltaZ; row += stepZ;}
+    if (onAdvance && !onAdvance(entered)) return;
   }
 }
 

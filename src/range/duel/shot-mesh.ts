@@ -20,101 +20,264 @@ export function decodeShotMesh(buffer: ArrayBuffer): ShotMesh {
   const view = new DataView(buffer);
   if (view.getUint32(0, true) !== MAGIC || view.getUint32(4, true) !== 1) throw new Error('Not a SprayLab shot mesh');
   const vertices = view.getUint32(8, true), triangles = view.getUint32(12, true);
-  const origin = [view.getFloat32(16, true), view.getFloat32(20, true), view.getFloat32(24, true)] as const;
+  const ox = view.getFloat32(16, true), oy = view.getFloat32(20, true), oz = view.getFloat32(24, true);
   const step = view.getFloat32(28, true);
   const coords = new Uint16Array(buffer, 32, vertices * 3);
   const indexOffset = 32 + vertices * 6 + (vertices * 6 % 4 ? 2 : 0);
   const indices = new Uint32Array(buffer, indexOffset, triangles * 3);
   const positions = new Float32Array(vertices * 3);
-  for (let i = 0; i < coords.length; i++) positions[i] = origin[i % 3] + coords[i] * step;
+  for (let i = 0, n = coords.length; i < n; i += 3) {
+    positions[i] = ox + coords[i] * step;
+    positions[i + 1] = oy + coords[i + 1] * step;
+    positions[i + 2] = oz + coords[i + 2] * step;
+  }
   return buildShotMesh(positions, indices);
 }
 
 /** Bin triangles into a uniform grid of CELL-metre cells by their bounds (CSR layout). */
 export function buildShotMesh(positions: Float32Array, indices: Uint32Array): ShotMesh {
   const triangles = indices.length / 3;
-  const min: [number, number, number] = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < positions.length; i += 3) for (let a = 0; a < 3; a++) {
-    const v = positions[i + a]; if (v < min[a]) min[a] = v; if (v > max[a]) max[a] = v;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0, n = positions.length; i < n; i += 3) {
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
   }
-  if (!triangles) {min[0] = min[1] = min[2] = 0; max[0] = max[1] = max[2] = 0;}
-  const dims: [number, number, number] = [0, 1, 2].map(a => Math.max(1, Math.ceil((max[a] - min[a]) / CELL) + 1)) as [number, number, number];
-  const span = (t: number, a: number, edge: 'lo' | 'hi') => {
-    const i0 = indices[t * 3] * 3 + a, i1 = indices[t * 3 + 1] * 3 + a, i2 = indices[t * 3 + 2] * 3 + a;
-    const value = edge === 'lo' ? Math.min(positions[i0], positions[i1], positions[i2]) : Math.max(positions[i0], positions[i1], positions[i2]);
-    return Math.min(dims[a] - 1, Math.max(0, Math.floor((value - min[a]) / CELL)));
-  };
-  const counts = new Uint32Array(dims[0] * dims[1] * dims[2] + 1);
-  const visit = (t: number, add: (cell: number) => void) => {
-    const x0 = span(t, 0, 'lo'), x1 = span(t, 0, 'hi'), y0 = span(t, 1, 'lo'), y1 = span(t, 1, 'hi'), z0 = span(t, 2, 'lo'), z1 = span(t, 2, 'hi');
-    for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) add(x + dims[0] * (z + dims[2] * y));
-  };
-  for (let t = 0; t < triangles; t++) visit(t, cell => counts[cell + 1]++);
-  for (let i = 1; i < counts.length; i++) counts[i] += counts[i - 1];
-  const cellTriangles = new Uint32Array(counts[counts.length - 1]), fill = counts.slice(0, -1);
-  for (let t = 0; t < triangles; t++) visit(t, cell => {cellTriangles[fill[cell]++] = t;});
-  return {positions, indices, triangles, min, cell: CELL, dims, cellStart: counts, cellTriangles, seen: new Uint32Array(triangles), stamp: 0};
-}
+  if (!triangles) {minX = minY = minZ = 0; maxX = maxY = maxZ = 0;}
+  const invCell = 1 / CELL;
+  const dimX = Math.max(1, Math.ceil((maxX - minX) * invCell) + 1);
+  const dimY = Math.max(1, Math.ceil((maxY - minY) * invCell) + 1);
+  const dimZ = Math.max(1, Math.ceil((maxZ - minZ) * invCell) + 1);
+  const maxCX = dimX - 1, maxCY = dimY - 1, maxCZ = dimZ - 1;
+  const counts = new Uint32Array(dimX * dimY * dimZ + 1);
+  const packBounds = dimX <= 256 && dimY <= 256 && dimZ <= 256 ? new Uint8Array(triangles * 6) : undefined;
+  if (packBounds) {
+    for (let t = 0, idx = 0, b = 0; t < triangles; t++, idx += 3, b += 6) {
+      const i0 = indices[idx] * 3, i1 = indices[idx + 1] * 3, i2 = indices[idx + 2] * 3;
+      const ax = positions[i0], bx = positions[i1], cx = positions[i2];
+      const loX = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+      const hiX = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+      let x0 = ((loX - minX) * invCell) | 0, x1 = ((hiX - minX) * invCell) | 0;
+      if (x0 > maxCX) x0 = maxCX; if (x1 > maxCX) x1 = maxCX;
 
-/** Möller–Trumbore, double-sided; returns the distance along the unit ray or -1. */
-function intersect(mesh: ShotMesh, t: number, o: Vec, d: Vec) {
-  const p = mesh.positions, i0 = mesh.indices[t * 3] * 3, i1 = mesh.indices[t * 3 + 1] * 3, i2 = mesh.indices[t * 3 + 2] * 3;
-  const e1x = p[i1] - p[i0], e1y = p[i1 + 1] - p[i0 + 1], e1z = p[i1 + 2] - p[i0 + 2];
-  const e2x = p[i2] - p[i0], e2y = p[i2 + 1] - p[i0 + 1], e2z = p[i2 + 2] - p[i0 + 2];
-  const px = d.y * e2z - d.z * e2y, py = d.z * e2x - d.x * e2z, pz = d.x * e2y - d.y * e2x;
-  const det = e1x * px + e1y * py + e1z * pz;
-  if (Math.abs(det) < 1e-12) return -1;
-  const inv = 1 / det, sx = o.x - p[i0], sy = o.y - p[i0 + 1], sz = o.z - p[i0 + 2];
-  const u = (sx * px + sy * py + sz * pz) * inv;
-  if (u < 0 || u > 1) return -1;
-  const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
-  const v = (d.x * qx + d.y * qy + d.z * qz) * inv;
-  if (v < 0 || u + v > 1) return -1;
-  return (e2x * qx + e2y * qy + e2z * qz) * inv;
-}
+      const ay = positions[i0 + 1], by = positions[i1 + 1], cy = positions[i2 + 1];
+      const loY = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+      const hiY = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+      let y0 = ((loY - minY) * invCell) | 0, y1 = ((hiY - minY) * invCell) | 0;
+      if (y0 > maxCY) y0 = maxCY; if (y1 > maxCY) y1 = maxCY;
 
-function hitOf(mesh: ShotMesh, t: number, distance: number, d: Vec): ShotSurfaceHit {
-  const p = mesh.positions, i0 = mesh.indices[t * 3] * 3, i1 = mesh.indices[t * 3 + 1] * 3, i2 = mesh.indices[t * 3 + 2] * 3;
-  const e1x = p[i1] - p[i0], e1y = p[i1 + 1] - p[i0 + 1], e1z = p[i1 + 2] - p[i0 + 2];
-  const e2x = p[i2] - p[i0], e2y = p[i2 + 1] - p[i0 + 1], e2z = p[i2 + 2] - p[i0 + 2];
-  let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
-  const length = Math.hypot(nx, ny, nz) || 1;
-  nx /= length; ny /= length; nz /= length;
-  const entering = nx * d.x + ny * d.y + nz * d.z < 0;
-  // Entry normals face the shooter and exit normals face along the ray, as the box intervals report them.
-  return {distance, normal: {x: nx + 0, y: ny + 0, z: nz + 0}, entering};
+      const az = positions[i0 + 2], bz = positions[i1 + 2], cz = positions[i2 + 2];
+      const loZ = az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz);
+      const hiZ = az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz);
+      let z0 = ((loZ - minZ) * invCell) | 0, z1 = ((hiZ - minZ) * invCell) | 0;
+      if (z0 > maxCZ) z0 = maxCZ; if (z1 > maxCZ) z1 = maxCZ;
+
+      packBounds[b] = x0; packBounds[b + 1] = x1;
+      packBounds[b + 2] = y0; packBounds[b + 3] = y1;
+      packBounds[b + 4] = z0; packBounds[b + 5] = z1;
+      if (x0 === x1 && y0 === y1 && z0 === z1) {
+        counts[x0 + dimX * (z0 + dimZ * y0) + 1]++;
+      } else {
+        for (let y = y0; y <= y1; y++) {
+          const yOff = dimZ * y;
+          for (let z = z0; z <= z1; z++) {
+            const base = dimX * (z + yOff) + 1;
+            for (let x = x0; x <= x1; x++) counts[x + base]++;
+          }
+        }
+      }
+    }
+  } else {
+    for (let t = 0, idx = 0; t < triangles; t++, idx += 3) {
+      const i0 = indices[idx] * 3, i1 = indices[idx + 1] * 3, i2 = indices[idx + 2] * 3;
+      const ax = positions[i0], bx = positions[i1], cx = positions[i2];
+      const loX = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+      const hiX = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+      let x0 = Math.floor((loX - minX) * invCell), x1 = Math.floor((hiX - minX) * invCell);
+      if (x0 < 0) x0 = 0; else if (x0 > maxCX) x0 = maxCX;
+      if (x1 < 0) x1 = 0; else if (x1 > maxCX) x1 = maxCX;
+
+      const ay = positions[i0 + 1], by = positions[i1 + 1], cy = positions[i2 + 1];
+      const loY = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+      const hiY = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+      let y0 = Math.floor((loY - minY) * invCell), y1 = Math.floor((hiY - minY) * invCell);
+      if (y0 < 0) y0 = 0; else if (y0 > maxCY) y0 = maxCY;
+      if (y1 < 0) y1 = 0; else if (y1 > maxCY) y1 = maxCY;
+
+      const az = positions[i0 + 2], bz = positions[i1 + 2], cz = positions[i2 + 2];
+      const loZ = az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz);
+      const hiZ = az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz);
+      let z0 = Math.floor((loZ - minZ) * invCell), z1 = Math.floor((hiZ - minZ) * invCell);
+      if (z0 < 0) z0 = 0; else if (z0 > maxCZ) z0 = maxCZ;
+      if (z1 < 0) z1 = 0; else if (z1 > maxCZ) z1 = maxCZ;
+
+      for (let y = y0; y <= y1; y++) {
+        const yOff = dimZ * y;
+        for (let z = z0; z <= z1; z++) {
+          const base = dimX * (z + yOff) + 1;
+          for (let x = x0; x <= x1; x++) counts[x + base]++;
+        }
+      }
+    }
+  }
+  for (let i = 1, n = counts.length; i < n; i++) counts[i] += counts[i - 1];
+  const cellTriangles = new Uint32Array(counts[counts.length - 1]);
+  const fill = counts.slice(0, -1);
+  if (packBounds) {
+    for (let t = 0, b = 0; t < triangles; t++, b += 6) {
+      const x0 = packBounds[b], x1 = packBounds[b + 1];
+      const y0 = packBounds[b + 2], y1 = packBounds[b + 3];
+      const z0 = packBounds[b + 4], z1 = packBounds[b + 5];
+      if (x0 === x1 && y0 === y1 && z0 === z1) {
+        const c = x0 + dimX * (z0 + dimZ * y0);
+        cellTriangles[fill[c]++] = t;
+      } else {
+        for (let y = y0; y <= y1; y++) {
+          const yOff = dimZ * y;
+          for (let z = z0; z <= z1; z++) {
+            const base = dimX * (z + yOff);
+            for (let x = x0; x <= x1; x++) cellTriangles[fill[x + base]++] = t;
+          }
+        }
+      }
+    }
+  } else {
+    for (let t = 0, idx = 0; t < triangles; t++, idx += 3) {
+      const i0 = indices[idx] * 3, i1 = indices[idx + 1] * 3, i2 = indices[idx + 2] * 3;
+      const ax = positions[i0], bx = positions[i1], cx = positions[i2];
+      const loX = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+      const hiX = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+      let x0 = Math.floor((loX - minX) * invCell), x1 = Math.floor((hiX - minX) * invCell);
+      if (x0 < 0) x0 = 0; else if (x0 > maxCX) x0 = maxCX;
+      if (x1 < 0) x1 = 0; else if (x1 > maxCX) x1 = maxCX;
+
+      const ay = positions[i0 + 1], by = positions[i1 + 1], cy = positions[i2 + 1];
+      const loY = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+      const hiY = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+      let y0 = Math.floor((loY - minY) * invCell), y1 = Math.floor((hiY - minY) * invCell);
+      if (y0 < 0) y0 = 0; else if (y0 > maxCY) y0 = maxCY;
+      if (y1 < 0) y1 = 0; else if (y1 > maxCY) y1 = maxCY;
+
+      const az = positions[i0 + 2], bz = positions[i1 + 2], cz = positions[i2 + 2];
+      const loZ = az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz);
+      const hiZ = az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz);
+      let z0 = Math.floor((loZ - minZ) * invCell), z1 = Math.floor((hiZ - minZ) * invCell);
+      if (z0 < 0) z0 = 0; else if (z0 > maxCZ) z0 = maxCZ;
+      if (z1 < 0) z1 = 0; else if (z1 > maxCZ) z1 = maxCZ;
+
+      for (let y = y0; y <= y1; y++) {
+        const yOff = dimZ * y;
+        for (let z = z0; z <= z1; z++) {
+          const base = dimX * (z + yOff);
+          for (let x = x0; x <= x1; x++) cellTriangles[fill[x + base]++] = t;
+        }
+      }
+    }
+  }
+  return {positions, indices, triangles, min: [minX, minY, minZ], cell: CELL, dims: [dimX, dimY, dimZ],
+    cellStart: counts, cellTriangles, seen: new Uint32Array(triangles), stamp: 0};
 }
 
 /** Every physics-surface crossing with distance in [from, to] along a unit ray, nearest first. */
 export function shotHits(mesh: ShotMesh, origin: Vec, direction: Vec, from: number, to: number): ShotSurfaceHit[] {
   const hits: ShotSurfaceHit[] = [];
   if (!(to >= from) || !mesh.triangles) return hits;
-  if (++mesh.stamp === 0xffffffff) {mesh.seen.fill(0); mesh.stamp = 1;}
-  const stamp = mesh.stamp, {min, cell, dims} = mesh;
-  // 3D DDA over the cells the segment passes through.
-  const start = {x: origin.x + direction.x * from, y: origin.y + direction.y * from, z: origin.z + direction.z * from};
-  const axes = ['x', 'y', 'z'] as const;
-  const index = axes.map((a, k) => Math.floor((start[a] - min[k]) / cell));
-  const step = axes.map(a => direction[a] > 0 ? 1 : direction[a] < 0 ? -1 : 0);
-  const next = axes.map((a, k) => step[k] === 0 ? Infinity
-    : from + ((min[k] + (index[k] + (step[k] > 0 ? 1 : 0)) * cell) - start[a]) / direction[a]);
-  const delta = axes.map((a, k) => step[k] === 0 ? Infinity : cell / Math.abs(direction[a]));
-  let entered = from;
-  for (let guard = 0; guard < 100000 && entered <= to; guard++) {
-    if (index[0] >= 0 && index[1] >= 0 && index[2] >= 0 && index[0] < dims[0] && index[1] < dims[1] && index[2] < dims[2]) {
-      const c = index[0] + dims[0] * (index[2] + dims[2] * index[1]);
-      for (let i = mesh.cellStart[c], end = mesh.cellStart[c + 1]; i < end; i++) {
-        const t = mesh.cellTriangles[i];
-        if (mesh.seen[t] === stamp) continue;
-        mesh.seen[t] = stamp;
-        const distance = intersect(mesh, t, origin, direction);
-        if (distance >= from && distance <= to) hits.push(hitOf(mesh, t, distance, direction));
-      }
-    } else if (step.every((s, k) => (s >= 0 && index[k] >= dims[k]) || (s <= 0 && index[k] < 0))) break;
-    const k = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : (next[1] < next[2] ? 1 : 2);
-    entered = next[k]; index[k] += step[k]; next[k] += delta[k];
+  const min = mesh.min, dims = mesh.dims, cell = mesh.cell;
+  const minX = min[0], minY = min[1], minZ = min[2];
+  const dimX = dims[0], dimY = dims[1], dimZ = dims[2];
+  const ox = origin.x, oy = origin.y, oz = origin.z;
+  const dx = direction.x, dy = direction.y, dz = direction.z;
+
+  // Clip [from, to] against the grid's 3D AABB before stepping cells.
+  let tStart = from, tEnd = to;
+  const maxX = minX + dimX * cell, maxY = minY + dimY * cell, maxZ = minZ + dimZ * cell;
+  if (dx === 0) {if (ox < minX || ox > maxX) return hits;}
+  else {
+    const a = (minX - ox) / dx, b = (maxX - ox) / dx;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > tStart) tStart = lo; if (hi < tEnd) tEnd = hi;
   }
-  return hits.sort((a, b) => a.distance - b.distance);
+  if (dy === 0) {if (oy < minY || oy > maxY) return hits;}
+  else {
+    const a = (minY - oy) / dy, b = (maxY - oy) / dy;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > tStart) tStart = lo; if (hi < tEnd) tEnd = hi;
+  }
+  if (dz === 0) {if (oz < minZ || oz > maxZ) return hits;}
+  else {
+    const a = (minZ - oz) / dz, b = (maxZ - oz) / dz;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > tStart) tStart = lo; if (hi < tEnd) tEnd = hi;
+  }
+  if (tStart > tEnd) return hits;
+
+  if (++mesh.stamp === 0xffffffff) {mesh.seen.fill(0); mesh.stamp = 1;}
+  const stamp = mesh.stamp;
+  const positions = mesh.positions, indices = mesh.indices;
+  const cellStart = mesh.cellStart, cellTriangles = mesh.cellTriangles, seen = mesh.seen;
+
+  const invCell = 1 / cell;
+  const sx = ox + dx * tStart, sy = oy + dy * tStart, sz = oz + dz * tStart;
+  let ix = Math.floor((sx - minX) * invCell), iy = Math.floor((sy - minY) * invCell), iz = Math.floor((sz - minZ) * invCell);
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+  let nextX = stepX === 0 ? Infinity : tStart + ((minX + (ix + (stepX > 0 ? 1 : 0)) * cell) - sx) / dx;
+  let nextY = stepY === 0 ? Infinity : tStart + ((minY + (iy + (stepY > 0 ? 1 : 0)) * cell) - sy) / dy;
+  let nextZ = stepZ === 0 ? Infinity : tStart + ((minZ + (iz + (stepZ > 0 ? 1 : 0)) * cell) - sz) / dz;
+  const deltaX = stepX === 0 ? Infinity : cell / Math.abs(dx);
+  const deltaY = stepY === 0 ? Infinity : cell / Math.abs(dy);
+  const deltaZ = stepZ === 0 ? Infinity : cell / Math.abs(dz);
+
+  let entered = tStart;
+  for (let guard = 0; guard < 100000 && entered <= tEnd; guard++) {
+    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < dimX && iy < dimY && iz < dimZ) {
+      const c = ix + dimX * (iz + dimZ * iy);
+      for (let i = cellStart[c], end = cellStart[c + 1]; i < end; i++) {
+        const t = cellTriangles[i];
+        if (seen[t] === stamp) continue;
+        seen[t] = stamp;
+        // Möller–Trumbore, double-sided; normal faces outward (matching native winding).
+        const t3 = t * 3;
+        const i0 = indices[t3] * 3, i1 = indices[t3 + 1] * 3, i2 = indices[t3 + 2] * 3;
+        const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2];
+        const e1x = positions[i1] - v0x, e1y = positions[i1 + 1] - v0y, e1z = positions[i1 + 2] - v0z;
+        const e2x = positions[i2] - v0x, e2y = positions[i2 + 1] - v0y, e2z = positions[i2 + 2] - v0z;
+        const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-12) continue;
+        const inv = 1 / det;
+        const rx = ox - v0x, ry = oy - v0y, rz = oz - v0z;
+        const u = (rx * px + ry * py + rz * pz) * inv;
+        if (u < 0 || u > 1) continue;
+        const qx = ry * e1z - rz * e1y, qy = rz * e1x - rx * e1z, qz = rx * e1y - ry * e1x;
+        const v = (dx * qx + dy * qy + dz * qz) * inv;
+        if (v < 0 || u + v > 1) continue;
+        const distance = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        if (distance >= from && distance <= to) {
+          let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+          const length = Math.hypot(nx, ny, nz) || 1;
+          nx /= length; ny /= length; nz /= length;
+          const entering = nx * dx + ny * dy + nz * dz < 0;
+          hits.push({distance, normal: {x: nx + 0, y: ny + 0, z: nz + 0}, entering});
+        }
+      }
+    } else if ((ix < 0 && stepX <= 0) || (ix >= dimX && stepX >= 0) ||
+      (iy < 0 && stepY <= 0) || (iy >= dimY && stepY >= 0) ||
+      (iz < 0 && stepZ <= 0) || (iz >= dimZ && stepZ >= 0)) break;
+    if (nextX < nextY) {
+      if (nextX < nextZ) {entered = nextX; ix += stepX; nextX += deltaX;}
+      else {entered = nextZ; iz += stepZ; nextZ += deltaZ;}
+    } else if (nextY < nextZ) {
+      entered = nextY; iy += stepY; nextY += deltaY;
+    } else {
+      entered = nextZ; iz += stepZ; nextZ += deltaZ;
+    }
+  }
+  if (hits.length > 1) hits.sort((a, b) => a.distance - b.distance);
+  return hits;
 }
 
 const meshes = new Map<string, ShotMesh | Promise<ShotMesh>>();
