@@ -117,6 +117,7 @@ export class Simulation {
   ammoFor(id: Equipment) {
     let state = this.ammoStates.get(id);
     if (!state) {state = new NativeReloadState(id); this.ammoStates.set(id, state);}
+    state.silentToggle = this.settings.keyboard.reloadToggle;
     return state;
   }
   get reloadState() {return this.ammoFor(this.equipped);}
@@ -262,6 +263,13 @@ export class Simulation {
     this.equipReadyAt = this.time + (this.active ? this.stats.deploy : 0);
     this.resumeHeldAt = this.triggerHeld ? this.equipReadyAt : undefined;
     return true;
+  }
+  /** A physical press of R: cancels a toggled silent reload, otherwise asks for a reload. */
+  pressReload() {
+    this.reloadHeld = true;
+    const state = this.reloadState;
+    if (state.active) {state.pressReload(this.time); return false;}
+    return this.reload(true);
   }
   reload(silent = this.reloadHeld, automatic = false) {
     if (!automatic && usesNativeReloadInput(this.equipped) && !reloadInputAllows(this.time,

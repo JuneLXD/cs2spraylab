@@ -55,14 +55,16 @@ export type SoundTimeline = {duration: number; cues: SoundCue[]; source?: string
 export type SoundTimelines = Record<string, Partial<Record<SoundAction, SoundTimeline>>>;
 export const nativeSoundTimelines: SoundTimelines = ('timelines' in soundEvents ? soundEvents.timelines : {}) as SoundTimelines;
 export type ActorSoundState = {id: string | number; generation?: number; equipment: string; alive: boolean;
-  local?: boolean; silent?: boolean; reloading: boolean; reloadEmpty?: boolean; reloadDuration?: number;
+  local?: boolean; silent?: boolean;
+  /** R held for a silent reload that the hold gate has not made silent yet (CS2 2026-10-28: no first reload sound). */
+  silentRequested?: boolean; reloading: boolean; reloadEmpty?: boolean; reloadDuration?: number;
   reloadRemaining?: number; actionId?: string | number; reloadPhase?: 'idle' | 'magazine' | 'start' | 'shell' | 'finish'; reloadProgress?: number};
 export type DueSoundCue = SoundCue & {actorId: string | number};
 
 /** Simulation-clock driven, one bounded timeline per actor. No asynchronous late sounds. */
 export class ActionSoundTimeline {
   private active = new Map<string | number, {timeline: SoundTimeline; start: number; duration: number;
-    cursor: number; local: boolean; progressAt?: number; progressTime?: number}>();
+    cursor: number; local: boolean; progressAt?: number; progressTime?: number; quiet?: boolean}>();
   private actors = new Map<string | number, ActorSoundState>();
   constructor(private timelines: SoundTimelines = nativeSoundTimelines, readonly capacity = 32) {}
   setTimelines(timelines: SoundTimelines) {this.clear(); this.timelines = timelines;}
@@ -96,6 +98,7 @@ export class ActionSoundTimeline {
         {duration: actor.reloadDuration, local: actor.local, elapsed});
     }
     const state = this.active.get(actor.id);
+    if (state) state.quiet = actor.reloading && !!actor.silentRequested;
     if (state && actor.reloading && Number.isFinite(actor.reloadProgress)) {
       // Cues follow animation work through the hold gate and its 0.99-rate tail.
       // Draw/fire timelines still use wall time; reloads receive a progress sample.
@@ -119,7 +122,8 @@ export class ActionSoundTimeline {
         if (offset > elapsed + 1e-8) break;
         state.cursor++;
         // Do not dump a reload's entire foley after a paused/background frame.
-        if (elapsed - offset <= .2 && now - (state.progressAt ?? now) <= .2 && (state.local || cue.audience !== 'local')) due.push({...cue, actorId: id});
+        // Since CS2's 2026-10-28 update a requested silent reload no longer lets its first cue through.
+        if (!state.quiet && elapsed - offset <= .2 && now - (state.progressAt ?? now) <= .2 && (state.local || cue.audience !== 'local')) due.push({...cue, actorId: id});
       }
       if (state.cursor >= state.timeline.cues.length || elapsed > state.duration) this.cancel(id);
     }

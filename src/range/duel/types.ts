@@ -10,6 +10,8 @@ export type ActorCommand = MoveInput & {
   firePressed: boolean;
   reloadPressed: boolean;
   reloadHeld?: boolean;
+  /** cl_weapon_stealth_reload_toggle: a silent reload keeps going after R is released. */
+  silentReloadToggle?: boolean;
   usePressed?: boolean;
   pickupPressed?:boolean;
   dropPressed?: boolean;

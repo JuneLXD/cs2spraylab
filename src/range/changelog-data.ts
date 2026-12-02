@@ -511,6 +511,11 @@ export const latestChanges = {
       'Set the angle, the length of the ramps and the size of the platform. Counter-strafe on the flat top, run down any of the four ramps, or come back up one from any direction.',
       'You drop to the floor off a ramp\'s side or past a corner of the platform. The lines on the ramps are now part of the surface itself, so they show from any angle.',
     ]},
+    {id: 'silent-reload-mode', title: 'Silent Reload Mode, as in CS2\'s October update', items: [
+      'Settings > Keyboard & Mouse has CS2\'s new Silent Reload Mode. With Toggle, a silent reload keeps going after you let go of R, and tapping R again switches it back to a fast reload.',
+      'Holding R for a silent reload now also keeps its first sound quiet, such as the AK-47\'s at 0.13 s, as CS2 has done since October 28.',
+      'Imported and exported CS2 configs carry cl_weapon_stealth_reload_toggle. Weapon stats and movement were checked against CS2\'s December 1 build and have not changed.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

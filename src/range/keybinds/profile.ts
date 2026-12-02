@@ -12,6 +12,8 @@ export type KeyboardProfile = {
   walkToggle: boolean;
   /** cl_debounce_zoom 0: holding Secondary Fire repeats it (CS2's "Repeat Enabled"). */
   zoomRepeat: boolean;
+  /** cl_weapon_stealth_reload_toggle (CS2 build 2000936+): a silent reload keeps going after R is released. */
+  reloadToggle: boolean;
   /** zoom_sensitivity_ratio. */
   zoomSensitivity: number;
   /** Where the binds came from, shown in Settings. */
@@ -40,7 +42,7 @@ export const cs2DefaultBinds: Readonly<Record<string, string>> = canonicalBinds(
  */
 export const trainerDefaultBinds: Readonly<Record<string, string>> = {...cs2DefaultBinds, c: '+duck', '4': 'slot11', RSHIFT: '+sprint', RCTRL: '+duck'};
 
-export const defaultKeyboard: KeyboardProfile = {binds: trainerDefaultBinds, aliases: {}, duckToggle: false, walkToggle: false, zoomRepeat: false, zoomSensitivity: 1};
+export const defaultKeyboard: KeyboardProfile = {binds: trainerDefaultBinds, aliases: {}, duckToggle: false, walkToggle: false, zoomRepeat: false, reloadToggle: false, zoomSensitivity: 1};
 
 /** Commands SprayLab acts on; other rows still round-trip through import and export. */
 export const trainerCommands = new Set(['+forward', '+back', '+left', '+right', '+sprint', '+duck', '+jump', '+use', '+attack', '+attack2',
@@ -64,7 +66,7 @@ export function sanitizeKeyboard(raw: unknown): KeyboardProfile {
   return {
     binds: strings(value.binds, canonicalKey) ?? trainerDefaultBinds,
     aliases: strings(value.aliases, name => /^[^\s;"]{1,64}$/.test(name) ? name.toLowerCase() : undefined) ?? {},
-    duckToggle: value.duckToggle === true, walkToggle: value.walkToggle === true, zoomRepeat: value.zoomRepeat === true,
+    duckToggle: value.duckToggle === true, walkToggle: value.walkToggle === true, zoomRepeat: value.zoomRepeat === true, reloadToggle: value.reloadToggle === true,
     zoomSensitivity: zoom,
     ...(source && typeof source.label === 'string' && typeof source.at === 'string'
       ? {source: {label: source.label.slice(0, 200), at: source.at.slice(0, 40)}} : {}),

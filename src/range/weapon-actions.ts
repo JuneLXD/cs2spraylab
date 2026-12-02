@@ -147,6 +147,17 @@ export class NativeReloadState {
   get phaseDuration() {return this.phase === 'idle' ? 0 : this.phase === 'start' ? SHELL_RELOAD_START
     : this.phase === 'finish' ? SHELL_RELOAD_FINISH : this.stats.reload;}
   get silent() {return this.active && this.clock.silent;}
+  /** The player asked for a silent reload (R held in a silent window), even before the hold gate turns it silent. */
+  get silentRequested() {return this.active && this.clock.requested;}
+  get silentToggle() {return this.clock.toggle;}
+  set silentToggle(toggle: boolean) {this.clock.setToggle(toggle);}
+  /** A new press of R during a reload (toggle mode: cancels a latched silent reload). */
+  pressReload(time: number) {
+    if (!this.active) return;
+    this.advance(time);
+    const silent = this.silent; this.clock.press();
+    if (silent !== this.silent) this.emit('reload-mode', this.clock.now);
+  }
   get progress() {return this.phaseDuration ? Math.max(0, Math.min(1, this.clock.position / this.phaseDuration)) : 0;}
   get until() {return this.active ? this.clock.at(this.phaseDuration) : 0;}
   get nextEventAt() {

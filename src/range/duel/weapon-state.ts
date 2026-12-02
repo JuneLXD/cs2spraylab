@@ -110,7 +110,10 @@ export class DuelWeaponState {
     // Magazine completion retains its existing deadline.
     const reloading = this.reload.active;
     const reloadEnd = this.reload.phase === 'finish' || this.reload.phase === 'magazine' ? this.reload.until : time;
+    this.reload.silentToggle = !!command.silentReloadToggle;
     this.reload.advance(time, command.reloadHeld);
+    // A new press during a toggled silent reload cancels it back to a fast reload.
+    if (command.reloadPressed && !command.reloadAutomatic && reloading) this.reload.pressReload(time);
     if (reloading && !this.reload.active) this.nextShotAt = Math.max(this.nextShotAt, reloadEnd);
     // Pending Glock rounds and eligible Glock/AWP primary input precede
     // secondary, including a held semiautomatic primary that produces no shot.

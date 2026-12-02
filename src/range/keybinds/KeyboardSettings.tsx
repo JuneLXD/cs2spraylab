@@ -109,6 +109,7 @@ export function KeyboardSettings({settings, update, notify}: Props) {
     row.bindkey === 'mouse_y' ? [settings.invertY ? '!pitch' : 'pitch', value => update({invertY: value === '!pitch'})]
       : row.convar === 'option_duck_method' ? [keyboard.duckToggle ? '1' : '0', value => setKeyboard({duckToggle: value === '1'})]
       : row.convar === 'option_speed_method' ? [keyboard.walkToggle ? '1' : '0', value => setKeyboard({walkToggle: value === '1'})]
+      : row.convar === 'cl_weapon_stealth_reload_toggle' ? [keyboard.reloadToggle ? '1' : '0', value => setKeyboard({reloadToggle: value === '1'})]
       : row.convar === 'cl_debounce_zoom' ? [keyboard.zoomRepeat ? '0' : '1', value => setKeyboard({zoomRepeat: value === '0'})]
       : undefined;
   const sliderValue = (row: SliderRow): [number, (value: number) => void] | undefined =>

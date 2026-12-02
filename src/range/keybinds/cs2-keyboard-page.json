@@ -59,6 +59,21 @@
         },
         {
           "kind": "enum",
+          "label": "Silent Reload Mode",
+          "convar": "cl_weapon_stealth_reload_toggle",
+          "values": [
+            {
+              "label": "Hold",
+              "value": "0"
+            },
+            {
+              "label": "Toggle",
+              "value": "1"
+            }
+          ]
+        },
+        {
+          "kind": "enum",
           "label": "Zoom Button Hold",
           "convar": "cl_debounce_zoom",
           "values": [

@@ -997,7 +997,7 @@ export class DuelEngine {
           this.sim.command(0, down ? (fighting ? {fireHeld: true, firePressed: true} : {}) : {fireHeld: false});
           return;
         case 'attack2': this.sim.command(0, down ? (fighting ? {secondaryPressed: true, secondaryHeld: true} : {}) : {secondaryHeld: false}); return;
-        case 'reload': this.sim.command(0, down ? {reloadPressed: true, reloadHeld: true} : {reloadHeld: false}); return;
+        case 'reload': this.sim.command(0, down ? {reloadPressed: true, reloadHeld: true, silentReloadToggle: this.settings.keyboard.reloadToggle} : {reloadHeld: false}); return;
         case 'inspect': if (down) this.inspect(); return;
         case 'use': if (down) {this.sim.command(0, {usePressed: true}); this.pickup();} return;
         case 'jump': if (down) this.sim.command(0, {jumpPressed: true});
@@ -1370,7 +1370,7 @@ export class DuelEngine {
     for(const actor of snapshots) {
       const state=actor.id===0?viewWeapon:this.sim.actors[actor.id].weapon;
       this.audio.syncActor({id:actor.id,generation:actor.generation,equipment:actor.equipment,alive:actor.alive,
-        reloading:actor.reloading,local:actor.id===0,silent:actor.reloadSilent,reloadEmpty:state.reloadEmpty,
+        reloading:actor.reloading,local:actor.id===0,silent:actor.reloadSilent,silentRequested:state.reload.silentRequested,reloadEmpty:state.reloadEmpty,
         reloadRemaining:Math.max(0,state.reloadUntil-this.sim.time),reloadDuration:state.reload.phaseDuration||equipmentStats(actor.equipment).reload,
         reloadPhase:state.reloadPhase,reloadProgress:state.reload.progress},
         this.sim.time,this.settings.volume,actor.id===0?undefined:this.soundLocation(actor.position));

@@ -114,6 +114,7 @@ export function importCs2Config(files: readonly ImportFile[], base: KeyboardProf
   setting('option_duck_method', value => profile.duckToggle = bool(value));
   setting('option_speed_method', value => profile.walkToggle = bool(value));
   setting('cl_debounce_zoom', value => profile.zoomRepeat = !bool(value));
+  setting('cl_weapon_stealth_reload_toggle', value => profile.reloadToggle = bool(value));
   setting('zoom_sensitivity_ratio', value => {if (Number.isFinite(Number(value))) profile.zoomSensitivity = Number(value);});
   setting('sensitivity', value => {if (Number(value) > 0) mouse.sensitivity = Math.min(10, Math.max(.05, Number(value)));});
   for (const [name, key] of [['m_yaw', 'mouseYaw'], ['m_pitch', 'mousePitch'], ['sensitivity_y_scale', 'sensitivityYScale']] as const) {
@@ -152,7 +153,7 @@ export function exportCfg(profile: KeyboardProfile, mouse: Pick<Settings, 'sensi
   lines.push('',
     `sensitivity "${mouse.sensitivity}"`, `zoom_sensitivity_ratio "${profile.zoomSensitivity}"`,
     `option_duck_method "${+profile.duckToggle}"`, `option_speed_method "${+profile.walkToggle}"`,
-    `cl_debounce_zoom "${+!profile.zoomRepeat}"`, `bind "mouse_y" "${mouse.invertY ? '!pitch' : 'pitch'}"`);
+    `cl_debounce_zoom "${+!profile.zoomRepeat}"`, `cl_weapon_stealth_reload_toggle "${+profile.reloadToggle}"`, `bind "mouse_y" "${mouse.invertY ? '!pitch' : 'pitch'}"`);
   if (mouse.invertX !== undefined) lines.push(`bind "mouse_x" "${mouse.invertX ? '!yaw' : 'yaw'}"`);
   for (const [name, key] of [['m_yaw', 'mouseYaw'], ['m_pitch', 'mousePitch'], ['sensitivity_y_scale', 'sensitivityYScale']] as const)
     if (mouse[key] !== undefined) lines.push(`${name} "${mouse[key]}"`);

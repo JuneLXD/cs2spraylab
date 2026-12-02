@@ -1001,7 +1001,7 @@ export class RangeEngine {
       switch (event.action) {
         case 'attack': if (!down) this.sim.release('mouse'); else if (this.loadedTarget && this.modelCache.has(this.sim.equipped)) this.sim.pressTrigger(); return;
         case 'attack2': this.sim.secondaryHeld = down; if (down) this.secondary(true); else if (this.sim.actions.isRevolver && this.sim.actions.alternateFire) this.sim.release('mouse'); return;
-        case 'reload': this.sim.reloadHeld = down; if (down) this.sim.reload(true); return;
+        case 'reload': if (down) this.sim.pressReload(); else this.sim.reloadHeld = false; return;
         case 'inspect': if (down) this.inspect(); return;
         case 'use': return;
         case 'jump': if (down) this.sim.input.jumpPressed = true;
@@ -1158,7 +1158,7 @@ export class RangeEngine {
     this.wasReloading = reloading;
     this.audio.updateListener(this.sim.position,this.sim.yaw,this.sim.pitch);
     this.audio.syncActor({id:'range-player',generation:this.sim.drillRevision,equipment:this.sim.equipped,alive:true,local:true,
-      reloading,silent:this.sim.reloadSilent,reloadEmpty:this.sim.reloadEmpty,reloadRemaining,reloadDuration:this.sim.reloadState.phaseDuration||this.sim.stats.reload,
+      reloading,silent:this.sim.reloadSilent,silentRequested:this.sim.reloadState.silentRequested,reloadEmpty:this.sim.reloadEmpty,reloadRemaining,reloadDuration:this.sim.reloadState.phaseDuration||this.sim.stats.reload,
       reloadPhase:this.sim.reloadPhase,reloadProgress:this.sim.reloadState.progress},
       this.sim.time,this.sim.settings.volume);
     for(const action of this.sim.drainActionEvents())if(action.kind==='reload-cancel')this.audio.cancelAction('range-player');
