@@ -21,6 +21,24 @@ function input(sim: DuelSimulation, patch: Partial<ActorCommand>) {
 }
 
 describe('event-time input and local presentation', () => {
+  it('signals local discharges once at acceptance, including held fire between draws', () => {
+    const sim = combat();
+    const sounds: {at: number; equipment: string; alternate: boolean}[] = [];
+    sim.onPlayerFire = shot => sounds.push({at: sim.time, equipment: shot.equipment, alternate: !!shot.alternate});
+    sim.advance(.002);
+    input(sim, {firePressed: true, fireHeld: true});
+    expect(sounds).toEqual([{at: .002, equipment: 'ak47', alternate: false}]);
+    sim.command(1, {firePressed: true});
+    input(sim, {firePressed: true, fireHeld: true}); // Still cooling down.
+    expect(sounds).toHaveLength(1);
+    sim.advance(.24);
+    const queued = sim.drainEvents().filter(event => event.kind === 'fire');
+    expect(queued.some(event => event.actorId === 1)).toBe(true);
+    expect(sounds.length).toBeGreaterThan(1);
+    expect(sounds).toEqual(queued.filter(event => event.actorId === 0)
+      .map(({at, equipment, alternate}) => ({at, equipment, alternate})));
+  });
+
   it('fires between ticks at the click angle and does not include a later flick', () => {
     const sim = combat();
     sim.advance(.002);

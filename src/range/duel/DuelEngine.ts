@@ -59,7 +59,7 @@ import {ActorCosmeticLoader, loadAgent, type ActorCosmeticInstance} from '../act
 import {REVOLVER_WINDUP} from '../weapon-actions';
 import {FrameMetrics, FramePacer, PerformanceMeter, qualityPolicy, renderPixelRatio} from '../performance';
 import {ShortcutGuard} from '../shortcut-guard';
-import {MuzzleFlashes, ShotEffects} from '../weapon-effects';
+import {hasTracer, MuzzleFlashes, ShotEffects} from '../weapon-effects';
 import {DuelRadar} from './radar';
 import {actorShadows,ActorShadowRenderer} from './shadow-scene';
 import {BOTZ_PLAYER_SPAWN, botzArena, botzDuelConfig, botzSummary, loadBotzHistory, sanitizeBotzConfig, saveBotzHistory,
@@ -116,6 +116,7 @@ export class DuelEngine {
   private readonly acoustics = new AcousticScene([], 'warehouse');
   readonly effects = new THREE.Group();
   readonly audio = new RangeAudio();
+  private readonly soundedShots = new WeakSet<DuelEvent>();
   /** CS2 bind table for keyboard, mouse buttons and wheel. */
   readonly binds: BindRuntime;
   /** Other console commands a bind runs, such as crosshair convars or cl_radar_scale. */
@@ -353,20 +354,23 @@ export class DuelEngine {
 
   private createSimulation() {
     const seed = seedForDesign(this.seed++, this.config.mapDesign);
+    let simulation: DuelSimulation;
     if (this.blitz && this.workshop && this.blitzArenas.length) {
       const arena = this.blitzArenas[this.blitzRun.index % this.blitzArenas.length];
-      const simulation = new DuelSimulation(this.config, seed, this.workshop, this.settings.weapon, this.settings.sidearm,
+      simulation = new DuelSimulation(this.config, seed, this.workshop, this.settings.weapon, this.settings.sidearm,
         this.settings.primaryEnabled && !this.blitz.noPrimary, undefined, {config: this.blitz, arena, level: this.blitzLevel ?? this.config.skill});
-      this.botzRecorded = false; this.arrivalsShown = 0; this.blitzRecorded = false;
-      simulation.playerAspect = this.camera.aspect;
-      return simulation;
+      this.blitzRecorded = false;
+    } else {
+      // Deathmatch plays AI Duel bots on the imported map; round-based duels keep their authored arenas.
+      const arena = !this.botz ? (this.workshop && this.config.respawnSeconds > 0 ? this.workshop : duelArena(seed, this.config.arenaScale))
+        : this.botz.map === 'island' ? reflexArena(this.botz) : this.workshop ?? botzArena();
+      simulation = new DuelSimulation(this.config, seed, arena, this.settings.weapon, this.settings.sidearm, this.settings.primaryEnabled, this.botz);
     }
-    // Deathmatch plays AI Duel bots on the imported map; round-based duels keep their authored arenas.
-    const arena = !this.botz ? (this.workshop && this.config.respawnSeconds > 0 ? this.workshop : duelArena(seed, this.config.arenaScale))
-      : this.botz.map === 'island' ? reflexArena(this.botz) : this.workshop ?? botzArena();
-    const simulation = new DuelSimulation(this.config, seed, arena, this.settings.weapon, this.settings.sidearm, this.settings.primaryEnabled, this.botz);
     this.botzRecorded = false; this.arrivalsShown = 0;
     simulation.playerAspect = this.camera.aspect;
+    simulation.onPlayerFire = shot => {
+      if (this.playShotSound(shot.equipment, !!shot.alternate)) this.soundedShots.add(shot);
+    };
     return simulation;
   }
 
@@ -1044,6 +1048,11 @@ export class DuelEngine {
   }}
   secondary() {this.sim.command(0, {secondaryPressed: true});}
 
+  private playShotSound(equipment: Equipment, alternate: boolean, location?: SpatialSound) {
+    if (equipment === 'knife') return this.audio.playKnife(alternate ? 'stab' : 'slash', this.settings.volume, location);
+    return this.audio.play(equipment, this.settings.volume, location);
+  }
+
   private processEvents(events: DuelEvent[]) {
     if (!events.length) return;
     const shots = new Map<number, Extract<DuelEvent, {kind: 'fire'}>>();
@@ -1078,8 +1087,8 @@ export class DuelEngine {
           this.kick = 1;
         }
         const location=event.actorId===0?undefined:this.soundLocation(event.origin);
-        if(event.equipment==='knife')this.audio.playKnife(event.alternate?'stab':'slash',this.settings.volume,location);
-        else this.audio.play(event.equipment,this.settings.volume,location);
+        // A newly decoded local sample gets its original draw-time chance if it was unavailable at the shot.
+        if (!this.soundedShots.delete(event)) this.playShotSound(event.equipment, !!event.alternate, location);
         this.audio.playAction(event.actorId,event.equipment,event.alternate?'fire-alt':'fire',this.sim.time,
           {local:event.actorId===0,volume:this.settings.volume,spatial:location});
       } else if (event.kind === 'sound') {
@@ -1165,39 +1174,39 @@ export class DuelEngine {
     for (const [id, shot] of shots) {
       const count = this.shotCounts.get(shot.actorId) ?? 0;
       this.shotCounts.set(shot.actorId, count + 1);
-      const trail = Math.min(shot.actorId === 0 ? 10 : 5,equipmentStats(shot.equipment).range*UNIT);
-      let start: THREE.Vector3 | undefined;
-      if (shot.actorId === 0 && this.viewMuzzle) {
+      const local = shot.actorId === 0;
+      let muzzle: THREE.Object3D | undefined;
+      if (local) {
         const ammo = this.sim.actors[0].weapon.ammo;
-        const barrel = shot.equipment === 'elite' ? this.viewRoot.getObjectByName(`spraylab-muzzle-${ammo % 2 ? 'right' : 'left'}`) ?? this.viewMuzzle : this.viewMuzzle;
-        this.viewFlashes.fire(barrel, shot.equipment, this.animationClock);
-        this.viewScene.updateMatrixWorld(true);
-        start = viewMuzzleToWorld(barrel.getWorldPosition(new THREE.Vector3()), this.viewCamera,
-          this.camera, this.width, this.height);
-      } else if (shot.actorId > 0) {
-        const muzzle = this.botMuzzles.get(shot.actorId);
+        muzzle = shot.equipment === 'elite' ? this.viewRoot.getObjectByName(`spraylab-muzzle-${ammo % 2 ? 'right' : 'left'}`) ?? this.viewMuzzle : this.viewMuzzle;
+        this.viewFlashes.fire(muzzle, shot.equipment, this.animationClock);
+      } else {
+        muzzle = this.botMuzzles.get(shot.actorId);
         this.shotEffects.flashes.fire(muzzle, shot.equipment, this.animationClock, true);
-        muzzle?.updateWorldMatrix(true, false);
-        start = muzzle?.getWorldPosition(new THREE.Vector3());
       }
-      const points=endpoints.get(id)??[];
-      const directions=shot.pelletDirections??[shot.direction];
-      for(const direction of directions) {
-      const matching=points.filter(point=>{
-        const delta=v3(point).sub(v3(shot.origin));
-        return delta.lengthSq()>.001&&delta.normalize().dot(v3(direction))>.99999;
-      }).sort((a,b)=>v3(a).distanceToSquared(v3(shot.origin))-v3(b).distanceToSquared(v3(shot.origin)));
-      const end=matching[0]??{x:shot.origin.x+direction.x*trail,y:shot.origin.y+direction.y*trail,z:shot.origin.z+direction.z*trail};
-      if (start && shot.equipment !== 'knife') {
-        const delta = v3(end).sub(start), length = delta.length();
-        const endpointAhead = v3(end).sub(this.camera.position).dot(this.camera.getWorldDirection(new THREE.Vector3())) > .1;
-        const obstruction = traceSolid(start, delta.clone().normalize(), this.sim.arena, length);
-        if (length > .15 && endpointAhead && obstruction.distance >= length - .08) {
-          // Practice tracers apply to your own shots; bots keep CS2's cadence.
-          this.shotEffects.trace(shot.equipment, count, start, v3(end), this.animationClock,
-            shot.actorId === 0 ? this.ownTraceColor : this.enemyTraceColor, shot.actorId === 0 ? this.settings.tracers : 'native');
+      const mode = local ? this.settings.tracers : 'native';
+      if (!muzzle || !hasTracer(shot.equipment, count, mode)) continue;
+      const barrel = muzzle.getWorldPosition(new THREE.Vector3());
+      const start = local ? viewMuzzleToWorld(barrel, this.viewCamera, this.camera, this.width, this.height) : barrel;
+      const forward = this.camera.getWorldDirection(new THREE.Vector3());
+      const trail = Math.min(local ? 10 : 5, equipmentStats(shot.equipment).range * UNIT);
+      const points = endpoints.get(id) ?? [];
+      const end = new THREE.Vector3(), delta = new THREE.Vector3();
+      for (const direction of shot.pelletDirections ?? [shot.direction]) {
+        end.copy(direction).multiplyScalar(trail).add(shot.origin);
+        let nearestSq = Infinity;
+        for (const point of points) {
+          delta.subVectors(point, shot.origin);
+          const distanceSq = delta.lengthSq();
+          if (distanceSq > .001 && distanceSq < nearestSq && delta.normalize().dot(direction) > .99999) {
+            end.copy(point); nearestSq = distanceSq;
+          }
         }
-      }
+        if (delta.subVectors(end, this.camera.position).dot(forward) <= .1) continue;
+        const length = delta.subVectors(end, start).length();
+        if (length <= .15 || traceSolid(start, delta.normalize(), this.sim.arena, length).distance < length - .08) continue;
+        this.shotEffects.trace(shot.equipment, count, start, end, this.animationClock,
+          local ? this.ownTraceColor : this.enemyTraceColor, mode);
       }
     }
   }

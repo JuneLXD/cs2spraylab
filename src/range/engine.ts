@@ -37,12 +37,13 @@ import {REVOLVER_WINDUP} from './weapon-actions';
 import type {DrillMode, ProgressionController} from './progression';
 import {batchStaticMeshes, disposeResources} from './duel/render-resources';
 import {ImpactCloud} from './impact-cloud';
+import {withShotVertices} from './shot-vertices';
 import {FrameMetrics, FramePacer, PerformanceMeter, qualityPolicy, renderPixelRatio} from './performance';
 import {ShortcutGuard, requestStageFullscreen} from './shortcut-guard';
 import {BindRuntime, cycleSlot, trainerSlot, type BindEvent} from './keybinds/runtime';
 import {attachBindInput} from './keybinds/dom-input';
 import {protectedCodes} from './keybinds/profile';
-import {MuzzleFlashes, ShotEffects} from './weapon-effects';
+import {hasTracer, MuzzleFlashes, ShotEffects} from './weapon-effects';
 import {muzzleAnchor, viewMuzzleToWorld} from './duel/tracers';
 import {resolveBulletRay,type PenetrationSolid,type SurfaceContact} from './duel/penetration';
 import {resolveDamage} from './duel/damage';
@@ -607,7 +608,14 @@ export class RangeEngine {
     });
     this.acoustics.setBoxes(this.coverSolids);return this.coverSolids;
   }
+  private tracerStart(muzzle: THREE.Object3D | undefined, shot: number) {
+    if (!muzzle || !hasTracer(this.sim.equipped, shot, this.sim.settings.tracers)) return;
+    return viewMuzzleToWorld(muzzle.getWorldPosition(new THREE.Vector3()), this.viewCamera, this.camera, this.width, this.height);
+  }
   shot(shot: Shot) {
+    const {volume, popMuteGun} = this.sim.settings;
+    if (shot.melee) this.audio.playKnife(shot.attack === 'secondary' ? 'stab' : 'slash', volume);
+    else if (!this.sim.pop || !popMuteGun) this.audio.play(this.sim.equipped, volume);
     if (!shot.melee && !this.attemptId && !this.sim.pop) {
       this.attemptTargets.clear();
       this.attemptId = this.progression?.beginDrill(this.sim.settings.mode as DrillMode, String(this.attemptRevision)) ?? null;
@@ -623,11 +631,12 @@ export class RangeEngine {
     const expectedTarget = this.targets[expectedIndex];
     const meshes=this.targetModels.filter(model=>model.parent?.visible).flatMap(scoringMeshes);
     const covers=this.physicalCover();
-    const rays=(shot.pelletDirections??[shot.direction]).map(dir=>{
+    const solids=this.visibleSolids();
+    const rays=withShotVertices(meshes, () => (shot.pelletDirections??[shot.direction]).map(dir=>{
       this.ray.set(vector(shot.origin),vector(dir));
       const intersections=this.ray.intersectObjects(meshes,false).filter(hit=>hit.distance<=shot.maxDistance);
       const target=intersections[0];
-      const wall=this.ray.intersectObjects(this.visibleSolids(),false)[0];
+      const wall=this.ray.intersectObjects(solids,false)[0];
       if(shot.kind==='melee'||shot.kind==='zeus') {
         const physical=target&&(!wall||target.distance<wall.distance)?target:undefined;
         const targetIndex=physical?this.targets.findIndex(parent=>!!parent.getObjectById(physical.object.id)):-1;
@@ -658,14 +667,14 @@ export class RangeEngine {
         return {...crossing,healthDamage:hit.healthDamage};
       });
       return {dir,physical:hits[0]?.physical,wall,hits,contacts:ray.surfaces};
-    });
+    }));
     const physicalHit=rays.find(ray=>ray.physical)?.physical;
     const accepted=rays.flatMap(ray=>ray.hits).filter(hit=>hit.targetIndex===expectedIndex);
     const hit=accepted[0]?.physical;
     const head=accepted.some(hit=>hit.head);
     if (shot.melee) {
       this.sim.resolveMeleeHit(shot.ordinal,!!physicalHit);
-      this.kick=1;this.audio.playKnife(shot.attack==='secondary'?'stab':'slash',this.sim.settings.volume);
+      this.kick=1;
       if(physicalHit)this.audio.playKnife('hit',this.sim.settings.volume);
       this.hitCaption.textContent=hit?'KNIFE HIT':'';this.hitTime=hit ? .45 : 0;
       this.hitmarker.style.color=this.hitCaption.style.color='#51edee';
@@ -673,15 +682,14 @@ export class RangeEngine {
     }
     const muzzles = this.viewMuzzles.get(this.sim.equipped), muzzle = muzzles?.main ?? muzzles?.[animationAmmo % 2 ? 'right' : 'left'];
     this.viewFlashes.fire(muzzle, this.sim.equipped, this.elapsed);
+    const start = this.tracerStart(muzzle, shot.index);
     for(const ray of rays) {
     const impact=ray.physical??ray.wall;
-    if (muzzle) {
-      this.viewScene.updateMatrixWorld(true);
-      const start = viewMuzzleToWorld(muzzle.getWorldPosition(new THREE.Vector3()), this.viewCamera, this.camera, this.width, this.height);
+    if (start) {
       const end = ray.contacts[0]?vector(ray.contacts[0].point):impact?.point ?? vector(shot.origin).addScaledVector(vector(ray.dir), Math.min(80,shot.maxDistance));
       const delta = end.clone().sub(start), length = delta.length();
       this.ray.set(start, delta.normalize());
-      const obstruction = this.ray.intersectObjects(this.visibleSolids(), false)[0];
+      const obstruction = this.ray.intersectObjects(solids, false)[0];
       if (length > .15 && (!obstruction || obstruction.distance >= length - .08))
         this.shotEffects.trace(this.sim.equipped, shot.index, start, end, this.elapsed, this.traceColor, this.sim.settings.tracers);
     }
@@ -712,7 +720,6 @@ export class RangeEngine {
       if (head) this.sim.heads++;
     }
     this.kick = 1;
-    this.audio.play(this.sim.equipped, this.sim.settings.volume);
     this.audio.playAction('range-player',this.sim.equipped,shot.attack==='secondary'?'fire-alt':'fire',this.sim.time,
       {local:true,volume:this.sim.settings.volume});
   }
@@ -725,6 +732,7 @@ export class RangeEngine {
     const pop = this.sim.pop!;
     const muzzles = this.viewMuzzles.get(this.sim.equipped), muzzle = muzzles?.main ?? muzzles?.[this.sim.loadedAmmo % 2 ? 'right' : 'left'];
     if (!shot.melee) this.viewFlashes.fire(muzzle, this.sim.equipped, this.elapsed);
+    const start = this.tracerStart(muzzle, shot.index);
     const bullet = shot.kind === 'bullet' || shot.kind === 'pellets' ? this.sim.stats : undefined;
     let popped = 0, struck = 0, banged = 0, swallowed = 0;
     for (const dir of shot.pelletDirections ?? [shot.direction]) {
@@ -740,11 +748,8 @@ export class RangeEngine {
       else if (end && !this.sim.settings.popHideImpacts) this.addImpact(this.impacts, end.clone().addScaledVector(vector(dir), -.012), end.distanceTo(vector(shot.origin)), this.missMaterial.color);
       if (pass && blocked) swallowed++;
       if (pass?.exit && !this.sim.settings.popHideImpacts) this.addImpact(this.impacts, vector(pass.entry.point).addScaledVector(vector(dir), -.012), pass.entry.distance, this.missMaterial.color);
-      if (muzzle && !shot.melee && end) {
-        this.viewScene.updateMatrixWorld(true);
-        const start = viewMuzzleToWorld(muzzle.getWorldPosition(new THREE.Vector3()), this.viewCamera, this.camera, this.width, this.height);
-        if (start.distanceTo(end) > .15) this.shotEffects.trace(this.sim.equipped, shot.index, start, end, this.elapsed, this.traceColor, this.sim.settings.tracers);
-      }
+      if (start && end && start.distanceTo(end) > .15)
+        this.shotEffects.trace(this.sim.equipped, shot.index, start, end, this.elapsed, this.traceColor, this.sim.settings.tracers);
     }
     if (shot.melee) this.sim.resolveMeleeHit(shot.ordinal, popped + struck > 0);
     this.kick = 1; this.hitTime = .45;
@@ -752,9 +757,7 @@ export class RangeEngine {
     const bang = banged ? 'WALLBANG ' : '';
     this.hitCaption.textContent = popped > 1 ? `${bang}${popped} POPS` : popped ? `${bang}POP` : struck ? `${bang}HIT` : swallowed ? 'BLOCKED' : 'MISS';
     if (popped || struck) this.audio.playPopSound(this.sim.settings.popSound, this.sim.settings.volume, Math.max(1, popped));
-    if (shot.melee) this.audio.playKnife(shot.attack === 'secondary' ? 'stab' : 'slash', this.sim.settings.volume);
-    else if (!this.sim.settings.popMuteGun) {
-      this.audio.play(this.sim.equipped, this.sim.settings.volume);
+    if (!shot.melee && !this.sim.settings.popMuteGun) {
       this.audio.playAction('range-player', this.sim.equipped, shot.attack === 'secondary' ? 'fire-alt' : 'fire', this.sim.time, {local: true, volume: this.sim.settings.volume});
     }
   }

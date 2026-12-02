@@ -178,14 +178,15 @@ export class RangeAudio {
     return this.emit(buffer, volume * event.volume * (event.mixgroup ? this.mixgroups[event.mixgroup] ?? 1 : 1) * attenuation, pitch,
       (mapped || pathMapped) && spatial ? {...spatial, distanceMapped: true} : spatial, pan);
   }
-  /** A shot: the event at CS2's level, plus its distant layer for other shooters (silent inside its curve's 800 units). */
+  /** Play the shot and its distant layer for other shooters. Returns true if a voice started. */
   play(weapon: Equipment, volume: number, spatial?: SpatialSound) {
-    if (this.events[weapon]) {
-      this.playEvent(weapon, volume, spatial, 0, EAR_TO_GUN_UNITS);
-      if (spatial && this.events[`${weapon}-distant`]) this.playEvent(`${weapon}-distant`, volume, spatial);
-    } else {
-      const buffer = this.buffers.get(weapon); if (buffer) this.emit(buffer, volume, 1, spatial);
+    if (!this.events[weapon]) {
+      const buffer = this.buffers.get(weapon);
+      return !!buffer && this.emit(buffer, volume, 1, spatial);
     }
+    const near = this.playEvent(weapon, volume, spatial, 0, EAR_TO_GUN_UNITS);
+    if (spatial && this.events[`${weapon}-distant`]) return this.playEvent(`${weapon}-distant`, volume, spatial) || near;
+    return near;
   }
   playStep(volume: number, pan = 0, heavy = false, spatial?: SpatialSound, surface = 'concrete') {
     this.playEvent(`${heavy ? 'land' : 'step'}-${surface}`, volume, spatial, pan, EAR_TO_FEET_UNITS);

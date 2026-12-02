@@ -516,6 +516,11 @@ export const latestChanges = {
       'Holding R for a silent reload now also keeps its first sound quiet, such as the AK-47\'s at 0.13 s, as CS2 has done since October 28.',
       'Imported and exported CS2 configs carry cl_weapon_stealth_reload_toggle. Weapon stats and movement were checked against CS2\'s December 1 build and have not changed.',
     ]},
+    {id: 'shot-response', title: 'Shot response', items: [
+      'Your gunshot sound starts when the weapon fires, including between rendered frames in Duel, Aim Botz and Deathmatch.',
+      'Range hit tests reuse the animated target vertices across entry, exit and pellet rays. Shotguns still score each pellet against the displayed model.',
+      'Tracers share one muzzle position per shot. Rounds without a tracer skip its visibility checks.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

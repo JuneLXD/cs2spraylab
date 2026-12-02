@@ -178,6 +178,8 @@ export class DuelSimulation {
   /** The aim report's recorder, when the engine keeps one. It sees the bots you can see (sampled every four steps, as the coach
    * does), each of your shots and what they hit. `triggerShots` counts the shots of the current trigger press. */
   aimLog?: AimRecorder;
+  /** Local discharge feedback is available at the accepted shot, even between draws. */
+  onPlayerFire?: (shot: Extract<DuelEvent, {kind: 'fire'}>) => void;
   private aimSight = new Set<number>();
   private nextSightAt = 0;
   private triggerShots = 0;
@@ -1134,7 +1136,9 @@ export class DuelSimulation {
 
   private emit(event: DuelEvent) {
     if (this.events.length === 512) this.events.shift();
-    this.events.push({...event, at: this.time});
+    const timed = {...event, at: this.time};
+    this.events.push(timed);
+    if (timed.kind === 'fire' && timed.actorId === 0) this.onPlayerFire?.(timed);
   }
 
   private emitSound(actor: CombatActor, sound: 'footstep' | 'landing', point: Vec) {

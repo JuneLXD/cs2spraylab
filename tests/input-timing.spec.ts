@@ -5,11 +5,12 @@ import {resolve} from 'node:path';
 for (const mode of ['duel', 'guided'] as const) {
   test(`${mode}: input responds between rendered frames without future simulation debt`, async ({page}, info) => {
     test.skip(info.project.name !== 'chromium', 'Chrome event-delivery regression');
+    test.setTimeout(180000);
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(mode => {
       localStorage.setItem('spraylab.range.v2', JSON.stringify({mode, weapon: 'ak47', quality: 'performance',
-        autoFullscreen: false, frameLimit: 0, volume: 0, sensitivity: 1, dpi: 800, resolution: '1920x1440', protectShortcuts: false}));
+        autoFullscreen: false, frameLimit: 0, volume: .2, sensitivity: 1, dpi: 800, resolution: '1920x1440', protectShortcuts: false}));
       localStorage.setItem('spraylab.duel.v1', JSON.stringify({botCount: 1, skill: 1, shortcutProtection: false}));
       window.addEventListener('pointerdown', event => {
         const probe = (window as any).responseProbe;
@@ -17,6 +18,7 @@ for (const mode of ['duel', 'guided'] as const) {
           probe.inputAt = performance.now(); probe.eventTimestamp = event.timeStamp;
           // One real rAF after this real DOM input; no synthetic frame clock.
           requestAnimationFrame(time => {
+            probe.nextFrameAt = performance.now();
             const e = (window as any).timingEngine;
             e.tick(time); cancelAnimationFrame(e.frame);
           });
@@ -42,6 +44,10 @@ for (const mode of ['duel', 'guided'] as const) {
     await expect(enter).toBeEnabled(); await enter.click();
     await page.waitForFunction(() => document.pointerLockElement === (window as any).timingEngine.renderer.domElement);
     await expect(enter).toBeHidden();
+    await page.waitForFunction(() => {
+      const {audio} = (window as any).timingEngine;
+      return audio.context?.state === 'running' && audio.buffers.has('ak47');
+    });
     await page.evaluate(mode => {
       const e = (window as any).timingEngine;
       cancelAnimationFrame(e.frame);
@@ -50,6 +56,16 @@ for (const mode of ['duel', 'guided'] as const) {
         e.sim.actors[0].yaw = Math.PI;
       } else e.sim.yaw = Math.PI;
       const probe = (window as any).responseProbe = {renderer: e.renderer.getContext().getParameter(e.renderer.getContext().RENDERER)};
+      const play = e.audio.play, start = AudioBufferSourceNode.prototype.start;
+      let localGunshot = false;
+      e.audio.play = function(weapon: string, volume: number, spatial: unknown) {
+        localGunshot = !!probe.inputAt && weapon === 'ak47' && !spatial;
+        try {return play.call(this, weapon, volume, spatial);} finally {localGunshot = false;}
+      };
+      AudioBufferSourceNode.prototype.start = function(...args) {
+        start.apply(this, args);
+        if (localGunshot) {probe.soundAt ??= performance.now(); probe.voices = (probe.voices ?? 0) + 1;}
+      };
       if (mode === 'duel') {
         const weapon = e.sim.actors[0].weapon, advance = weapon.advance;
         weapon.advance = function(...args: any[]) {
@@ -76,10 +92,14 @@ for (const mode of ['duel', 'guided'] as const) {
       e.inputClock.reset(performance.now());
       e.renderer.domElement.focus();
     }, mode);
-    // Dispatch the pair together. Separate down/up round trips can hold the
-    // trigger for several cycles while software WebGL blocks the main thread.
+    // A stationary click under pointer lock. Send the two transitions together
+    // so software rendering cannot hold the trigger for multiple shots.
     const box = (await page.locator(selector).boundingBox())!;
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    const mouse = await page.context().newCDPSession(page);
+    const click = {x: box.x + box.width / 2, y: box.y + box.height / 2, button: 'left' as const, clickCount: 1};
+    await Promise.all([mouse.send('Input.dispatchMouseEvent', {...click, type: 'mousePressed', buttons: 1}),
+      mouse.send('Input.dispatchMouseEvent', {...click, type: 'mouseReleased', buttons: 0})]);
+    await mouse.detach();
     const fired = await page.evaluate(mode => {
       const e = (window as any).timingEngine;
       return {ammo: mode === 'duel' ? e.sim.actors[0].weapon.ammo : e.sim.loadedAmmo,
@@ -92,13 +112,17 @@ for (const mode of ['duel', 'guided'] as const) {
       const p = (window as any).responseProbe;
       return {inputToEffectMs: p.effectAt - p.inputAt, inputToRenderStartMs: p.renderAt - p.inputAt,
         inputToRenderSubmittedMs: p.submittedAt - p.inputAt, eventDispatchMs: p.inputAt - p.eventTimestamp,
+        inputToAudioScheduledMs: p.soundAt - p.inputAt, inputToNextFrameMs: p.nextFrameAt - p.inputAt, voices: p.voices,
         cameraPitch: p.cameraPitch, renderer: p.renderer};
     });
     expect(response.inputToEffectMs).toBeGreaterThanOrEqual(0);
     expect(response.inputToRenderStartMs).toBeGreaterThanOrEqual(response.inputToEffectMs);
+    expect(response.voices).toBe(1);
+    expect(response.inputToAudioScheduledMs).toBeGreaterThanOrEqual(response.inputToEffectMs);
+    expect(response.inputToAudioScheduledMs).toBeLessThanOrEqual(response.inputToNextFrameMs);
     expect(response.cameraPitch).toBeGreaterThan(0);
     // CPU event/render submission timings only: compositor/display latency is outside this harness.
-    const dir = resolve('../native-audit/reports/feel-response');
+    const dir = resolve(process.env.SPRAYLAB_RESPONSE_REPORTS ?? '../native-audit/reports/feel-response');
     await mkdir(dir, {recursive: true});
     await writeFile(resolve(dir, `${mode}.json`), JSON.stringify(response, null, 2) + '\n');
     await info.attach(`${mode}-response`, {body: JSON.stringify(response), contentType: 'application/json'});
