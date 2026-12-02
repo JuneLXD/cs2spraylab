@@ -7,11 +7,41 @@ const AIR_STEP = f(.1), AIR_PITCH = f(.2), AIR_DROP = f(.4), PITCH_LIMIT = f(89.
 const ALPHA_TIME = f(.03), ALPHA_LONG = f(.8), CYCLE_TIME = f(.32), CYCLE_TIME_ZOOMED = f(.65), ZOOMED_AMPLITUDE = f(.8);
 const PI = f(Math.PI), RADIANS = f(Math.PI / 180);
 const TINY = f(1e-17), HUGE = f(1e17);
+const SWAY_SMOOTHING = f(15), SWAY_ANGLE = f(.075), HISTORY_RATE = 64, HISTORY_LOOKBACK = 4, RATE_SCALE = f(16);
 
 export type SourceVector = [number, number, number];
 /** Source angles in degrees: pitch (positive down), yaw, roll. */
 export type SourceAngles = [number, number, number];
 export type BobState = {air: number; cycle: number; smooth: [number, number, number, number]; bob: SourceVector};
+/** Look sway input: the angle-history rate (degrees/second) and the global clock. */
+export type LookFrame = {rate: SourceVector; now: number};
+
+const wrapDegrees = (degrees: number) => f(degrees - Math.round(degrees / 360) * 360);
+
+/**
+ * The player's 64 Hz eye-angle history (four slots behind the newest): rate is the
+ * wrapped difference to the entry 1/16 s older, times 16. Passes 25-30 replay this
+ * arithmetic exactly; the writer's phase against the trainer's 128 Hz steps is not bound.
+ */
+export class LookHistory {
+  private readonly angles: [number, number][] = [];
+  private tick?: number;
+  reset() {this.angles.length = 0; this.tick = undefined;}
+  /** Source pitch/yaw in degrees at simulation time `time`. */
+  sample(time: number, pitch: number, yaw: number): SourceVector {
+    const tick = Math.floor(time * HISTORY_RATE + 1e-9), entry: [number, number] = [f(pitch), f(yaw)];
+    if (this.tick === undefined || tick < this.tick || tick - this.tick > HISTORY_LOOKBACK * 4) {
+      this.angles.length = 0;
+      for (let i = 0; i <= HISTORY_LOOKBACK; i++) this.angles.push(entry);
+    } else for (let i = this.tick; i < tick; i++) {
+      this.angles.push(entry);
+      if (this.angles.length > HISTORY_LOOKBACK + 1) this.angles.shift();
+    }
+    this.tick = tick;
+    const newest = this.angles[this.angles.length - 1], oldest = this.angles[0];
+    return [f(wrapDegrees(f(newest[0] - oldest[0])) * RATE_SCALE), f(wrapDegrees(f(newest[1] - oldest[1])) * RATE_SCALE), 0];
+  }
+}
 export type BobFrame = {
   /** FL_ONGROUND. */
   grounded?: boolean;
@@ -62,13 +92,17 @@ const toward = (value: number, target: number, alpha: number) => f(f(f(target - 
  * Native HUD weapon motion (client 2000930, 0x1fa68cb..0x1fa6f9c): the air
  * state, then velocity bob. It advances once per displayed HUD update and
  * changes the model's origin and angles only; the camera is untouched.
- * Not ported: the burst-weapon (Glock/FAMAS) mode-switch offset and look sway.
+ * Look sway follows the bob. Not ported: the burst-weapon (Glock/FAMAS) mode-switch offset.
  */
 export class ViewmodelMotion implements BobState {
   air = 0;
   cycle = 0;
   smooth: [number, number, number, number] = [0, 0, 0, 0];
   bob: SourceVector = [0, 0, 0];
+  sway: SourceVector = [0, 0, 0];
+  swayTime = 0;
+  private clock = 0;
+  readonly history = new LookHistory();
   private readonly euler = new Euler(0, 0, 0, 'YXZ');
   private readonly inverseCamera = new Quaternion();
   private readonly offset = new Vector3();
@@ -77,10 +111,13 @@ export class ViewmodelMotion implements BobState {
   get amount() {return this.air;}
   set amount(value: number) {this.air = value;}
 
-  reset() {this.air = 0; this.cycle = 0; this.smooth = [0, 0, 0, 0]; this.bob = [0, 0, 0];}
+  reset() {
+    this.air = 0; this.cycle = 0; this.smooth = [0, 0, 0, 0]; this.bob = [0, 0, 0];
+    this.sway = [0, 0, 0]; this.swayTime = 0; this.clock = 0; this.history.reset();
+  }
 
   /** One native update. Returns the Source origin offset and the model's Source angles. */
-  step(base: SourceAngles, grounded: boolean, frame?: Omit<BobFrame, 'grounded'>): {origin: SourceVector; angles: SourceAngles} {
+  step(base: SourceAngles, grounded: boolean, frame?: Omit<BobFrame, 'grounded'>, look?: LookFrame): {origin: SourceVector; angles: SourceAngles} {
     let [pitch, yaw, roll] = base.map(f) as SourceAngles;
     const origin: SourceVector = [0, 0, 0];
     const target = grounded ? 0 : f(2), gap = f(target - this.air);
@@ -128,6 +165,20 @@ export class ViewmodelMotion implements BobState {
       yaw = f(f(f(f(yaw + 360) + 180) % 360) - 180);
     }
     pitch = -PITCH_LIMIT > pitch ? -PITCH_LIMIT : Math.min(PITCH_LIMIT, pitch);
+    if (look) {
+      // Look sway (0x1fa6f9c..0x1fa710b): smooth the history rate on the global
+      // clock, then move the origin by Forward(A - .075 rate) - Forward(A). No rotation.
+      const now = f(look.now);
+      if (this.swayTime > 0) {
+        const blend = Math.min(Math.max(f(f(now - this.swayTime) * SWAY_SMOOTHING), 0), 1);
+        this.sway = this.sway.map((value, index) => toward(value, f(look.rate[index]), blend)) as SourceVector;
+      }
+      this.swayTime = now;
+      const lagged = sourceAngleVectors([f(pitch - f(this.sway[0] * SWAY_ANGLE)), f(yaw - f(this.sway[1] * SWAY_ANGLE)),
+        f(roll - f(this.sway[2] * SWAY_ANGLE))]).forward;
+      const current = sourceAngleVectors([pitch, yaw, roll]).forward;
+      for (let i = 0; i < 3; i++) origin[i] = f(f(lagged[i] - current[i]) + origin[i]);
+    }
     return {origin, angles: [pitch, yaw, roll]};
   }
 
@@ -137,10 +188,17 @@ export class ViewmodelMotion implements BobState {
    * it only the air state applies (the earlier behaviour).
    */
   apply(model: {position: Vector3; quaternion: Quaternion}, view: ReturnType<typeof recoilView>, grounded: boolean,
-    frame?: {velocity: {x: number; y: number; z: number}; bodyYaw: number; maxSpeed: number; dt: number; zoomed: boolean}) {
+    frame?: {velocity: {x: number; y: number; z: number}; bodyYaw: number; maxSpeed: number; dt: number; zoomed: boolean;
+      /** Eye angles (trainer radians) and simulation time for the 64 Hz look history. */
+      eye?: {pitch: number; yaw: number}; time?: number}) {
     const base: SourceAngles = [-view.pitch / DEG, view.yaw / DEG, -view.roll / DEG];
+    let look: LookFrame | undefined;
+    if (frame?.eye && frame.time !== undefined) {
+      this.clock += Math.max(0, frame.dt);
+      look = {rate: this.history.sample(frame.time, -frame.eye.pitch / DEG, frame.eye.yaw / DEG), now: this.clock};
+    }
     const {origin, angles} = this.step(base, grounded, frame && {maxSpeed: frame.maxSpeed, dt: frame.dt, zoomed: frame.zoomed,
-      bodyYaw: frame.bodyYaw / DEG, velocity: [-frame.velocity.z / UNIT, -frame.velocity.x / UNIT, frame.velocity.y / UNIT]});
+      bodyYaw: frame.bodyYaw / DEG, velocity: [-frame.velocity.z / UNIT, -frame.velocity.x / UNIT, frame.velocity.y / UNIT]}, look);
     // Yaw and roll as deltas, so wrapping never turns the model a full circle.
     const yawDelta = ((angles[1] - base[1] + 540) % 360) - 180;
     applyViewmodelRecoil(model.quaternion, view, -angles[0] * DEG, view.yaw + yawDelta * DEG, view.roll - (angles[2] - f(base[2])) * DEG);

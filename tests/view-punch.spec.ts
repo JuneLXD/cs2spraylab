@@ -206,8 +206,14 @@ for (const mode of ['duel', 'guided'] as const) {
         peak = Math.max(peak, Math.hypot(...e.viewMotion.bob));
       }
       const running = [...e.viewMotion.bob];
+      // Turn at 300 degrees/second: the look-sway history and smoothing follow the eye yaw.
+      for (let i = 0; i < 20; i++) {
+        // This test holds simulation time still; the 64 Hz look history runs on it, so step it here.
+        actor.yaw += 5 * Math.PI / 180; e.sim.time += 1 / 60; timestamp += 1000 / 60; e.tick(timestamp); cancelAnimationFrame(e.frame);
+      }
+      const sway = [...e.viewMotion.sway];
       e.viewMotion.apply = original;
-      return {frames: frames.slice(-3), peak, running, cycle: e.viewMotion.cycle,
+      return {frames: frames.slice(-23, -20), peak, running, cycle: e.viewMotion.cycle, sway,
         weapon: (mode === 'duel' ? e.sim.actors[0].weapon.actions : e.sim.actions).stats.speed};
     }, {mode});
     for (const frame of bob.frames) {
@@ -219,7 +225,9 @@ for (const mode of ['duel', 'guided'] as const) {
       expect(frame.maxSpeed).toBe(bob.weapon);
       expect(frame.dt).toBeGreaterThan(0); expect(frame.dt).toBeLessThan(.05);
       expect(frame.zoomed).toBe(false);
+      expect(frame.eye.yaw).toBe(frame.actorYaw); expect(typeof frame.time).toBe('number');
     }
+    expect(bob.sway[1]).toBeGreaterThan(100);
     expect(bob.cycle).toBeGreaterThan(1);
     expect(bob.peak).toBeGreaterThan(.5);
     expect(errors).toEqual([]);

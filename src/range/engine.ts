@@ -1224,9 +1224,10 @@ export class RangeEngine {
     const offset = this.viewOffset ?? VIEWMODEL_OFFSET;
     const modelKick=this.viewAnimations.get(this.sim.equipped)?.hasFireMotion?0:this.kick;
     this.weaponRoot.position.set(offset.x, offset.y, offset.z + modelKick * .015);
-    // CS2's HUD weapon motion: air state plus velocity bob, once per displayed frame.
+    // CS2's HUD weapon motion: air state, velocity bob and look sway, once per displayed frame.
     this.viewMotion.apply(this.weaponRoot, view, this.sim.grounded, {velocity: {x: this.sim.velocity.x, y: this.sim.verticalVelocity, z: this.sim.velocity.z},
-      bodyYaw: this.sim.yaw, maxSpeed: this.sim.actions.stats.speed, dt: this.sim.active ? dt : 0, zoomed: this.sim.actions.zoom > 0});
+      bodyYaw: this.sim.yaw, maxSpeed: this.sim.actions.stats.speed, dt: this.sim.active ? dt : 0, zoomed: this.sim.actions.zoom > 0,
+      eye: {pitch: this.sim.pitch, yaw: this.sim.yaw}, time: this.sim.time});
     if (modelKick && this.sim.slot !== 3) this.weaponRoot.rotation.x += modelKick * .02;
     let crossTransform: string;
     if (this.sim.settings.follow) {

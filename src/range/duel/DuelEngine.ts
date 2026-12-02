@@ -1469,10 +1469,11 @@ export class DuelEngine {
     this.viewRoot.position.set(offset.x,
       offset.y - (player.alive ? 0 : death.weaponDrop * .5), offset.z + modelKick * .018);
     this.viewRoot.visible = !scoped && (player.alive || deathAge < .25);
-    // CS2's HUD weapon motion: air state plus velocity bob, once per displayed frame.
+    // CS2's HUD weapon motion: air state, velocity bob and look sway, once per displayed frame.
     if (player.alive) this.viewMotion.apply(this.viewRoot, view, player.grounded ?? player.feet === 0, {
       velocity: {x: player.velocity.x, y: player.verticalVelocity ?? 0, z: player.velocity.z}, bodyYaw: player.yaw,
-      maxSpeed: viewWeapon.actions.stats.speed, dt: this.paused ? 0 : dt, zoomed: viewWeapon.actions.zoom > 0});
+      maxSpeed: viewWeapon.actions.stats.speed, dt: this.paused ? 0 : dt, zoomed: viewWeapon.actions.zoom > 0,
+      eye: {pitch: player.pitch, yaw: player.yaw}, time: this.sim.time});
     else applyViewmodelRecoil(this.viewRoot.quaternion, view);
     if (modelKick && player.equipment !== 'knife') this.viewRoot.rotation.x += modelKick * .035;
     this.audio.updateListener(this.camera.position, view.yaw, view.pitch);

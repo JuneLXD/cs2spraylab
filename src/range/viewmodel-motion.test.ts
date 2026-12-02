@@ -72,3 +72,35 @@ describe('weapon bob in the trainer weapon scene', () => {
     expect(model.position.length()).toBe(0);
   });
 });
+
+import swayNative from '../../docs/evidence/viewmodel-sway-native.json';
+import {LookHistory} from './viewmodel-motion';
+
+type SwayRow = {case: string; maxSpeed: number; samples: {dt: number; now: number; rate: SourceVector; velocity: SourceVector; grounded: boolean;
+  base: SourceAngles; out: {origin: SourceVector; angles: SourceAngles; sway: SourceVector; swayTime: number}}[]};
+
+describe('native look sway (client 2000930)', () => {
+  for (const row of swayNative.rows as unknown as SwayRow[]) it(`replays every native frame: ${row.case}`, () => {
+    const motion = new ViewmodelMotion(), history = new LookHistory();
+    let worst = 0, rateError = 0;
+    for (const sample of row.samples) {
+      // The 64 Hz writer: wrapped difference to the entry four ticks older, times 16.
+      const rate = history.sample(sample.now, sample.base[0], sample.base[1]);
+      rateError = Math.max(rateError, ...rate.map((value, i) => Math.abs(value - sample.rate[i])));
+      const {origin, angles} = motion.step(sample.base, sample.grounded, {velocity: sample.velocity, bodyYaw: sample.base[1],
+        maxSpeed: row.maxSpeed, dt: sample.dt, zoomed: false}, {rate: sample.rate, now: sample.now});
+      worst = Math.max(worst, ...origin.map((value, i) => Math.abs(value - sample.out.origin[i])),
+        ...angles.map((value, i) => Math.abs(wrap(value - sample.out.angles[i]))),
+        ...motion.sway.map((value, i) => Math.abs(value - sample.out.sway[i])), Math.abs(motion.swayTime - sample.out.swayTime));
+    }
+    // The generator subtracts double angles before rounding; the port stores float32 angles as the history does.
+    expect(rateError).toBeLessThan(2e-4);
+    expect(worst).toBeLessThan(TOL);
+  });
+
+  it('lags the weapon behind a flick and recentres after it', () => {
+    const flick = (swayNative.rows as unknown as SwayRow[]).find(row => row.case === 'flickRight')!;
+    expect(Math.hypot(...flick.samples[10].out.origin)).toBeGreaterThan(.3);
+    expect(Math.hypot(...flick.samples[flick.samples.length - 1].out.origin)).toBeLessThan(.01);
+  });
+});
