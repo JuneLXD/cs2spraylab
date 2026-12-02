@@ -19,6 +19,7 @@ import {ALL_EXTENSIONS} from '@gltf-transform/extensions';
 import {listVpk, readVpkEntry, writeVpk} from './vpk.mjs';
 import {buildMapCollision, writeMapCollision} from './map-collision.mjs';
 import {refineMapCollision} from './refine-map-collision.mjs';
+import {buildShotMesh, encodeShotMesh} from './map-shot-mesh.mjs';
 import {prepareMapPresentation, restoreMapTextureAlpha, optimizeMapPresentation} from './prepare-map-presentation.mjs';
 import {readMapLighting} from './map-lighting.mjs';
 
@@ -98,6 +99,15 @@ if (!resume || !fs.existsSync(collisionFile) || JSON.parse(fs.readFileSync(colli
   writeMapCollision(collisionFile, {name, ...data});
   console.log(`collision: ${data.stats.boxes} boxes from ${data.stats.triangles} triangles, ${data.spawns.length} spawns, ${data.stats.spots} spots`);
 } else console.log(`collision: keeping ${collisionFile}`);
+
+// Bullet geometry: the native physics surfaces that stop bullets (see tools/map-shot-mesh.mjs).
+{
+  const shots = encodeShotMesh(await buildShotMesh(path.join(work, `physics/maps/${name}/world_physics_physics.glb`),
+    JSON.parse(fs.readFileSync(collisionFile, 'utf8'))));
+  fs.mkdirSync('public/revamp/maps', {recursive: true});
+  fs.writeFileSync(`public/revamp/maps/${name}.shots.bin`, shots);
+  console.log(`shots: public/revamp/maps/${name}.shots.bin, ${(shots.length / 1048576).toFixed(1)} MiB (add shots: to workshopMaps)`);
+}
 
 // The rendered world: shadow-only casters dropped, visible native overlays retained, the map's own lights dropped (the engine lights the
 // dynamic actors), and any surface without a material grey-boxed by its name.

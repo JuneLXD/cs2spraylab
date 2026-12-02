@@ -1,6 +1,7 @@
 // Turns a CS2 map's exported physics (glTF) and entity lump into the duel engine's map data: axis-aligned collision
 // boxes, spawns and standing spots for bots. The engine only collides against boxes, so the physics is voxelised:
-//  1. surfaces are voxelised at VOXEL metres, keeping their surface material (player clips and pass-bullets separately);
+//  1. surfaces are voxelised at VOXEL metres, keeping their surface material (player clips and pass-bullets separately;
+//     grenade, light and sound clips are dropped: they stop neither players nor bullets);
 //  2. air is flood-filled from the spawns, and everything the air cannot reach is solid (a crate's inside, outdoors);
 //  3. the solid voxels around the air are merged greedily into boxes.
 import fs from 'node:fs';
@@ -23,9 +24,21 @@ export function parseEntities(text) {
   }).filter(entity => entity.classname);
 }
 
-const groupOf = name => /passbullets|playerclip/.test(name) ? CLIP : 1 + mapMaterials.indexOf(
-  /glass/.test(name) ? 'glass' : /grate|chainlink/.test(name) ? 'grate' : /metal/.test(name) ? 'metal'
-    : /wood|cardboard|crate|plastic|carpet|sheetrock/.test(name) ? 'wood' : 'concrete');
+const material = name => 1 + mapMaterials.indexOf(/glass/.test(name) ? 'glass' : /grate|chainlink/.test(name) ? 'grate'
+  : /metal/.test(name) ? 'metal' : /wood|cardboard|crate|plastic|carpet|sheetrock/.test(name) ? 'wood' : 'concrete');
+
+/** A physics group's collision label from its native InteractAs layers: 0 drops it (grenade, light and sound clips stop
+ * neither players nor bullets), CLIP stops movement only, otherwise its surface material. */
+export function physicsCollisionLabel(name, extras = {}) {
+  const flags = extras.InteractAs ?? [];
+  if (flags.length && !flags.some(flag => ['solid', 'window', 'playerclip', 'npcclip', 'passbullets'].includes(flag))) {
+    if (flags.every(flag => ['csgo_grenadeclip', 'blocklight', 'blocksound'].includes(flag))) return 0;
+    throw new Error(`Unsupported physics interaction: ${flags.join(', ')}`);
+  }
+  // Without InteractAs (older exports) the group name carries the layers.
+  if (!flags.length && /grenadeclip/.test(name) && !/solid|playerclip|npcclip|passbullets|window/.test(name)) return 0;
+  return /passbullets|playerclip|npcclip/.test(name) ? CLIP : material(extras.SurfaceProperty ?? name);
+}
 
 export async function buildMapCollision({physics, entities, voxel = .1, headroom = 4, margin = .5, below = 1.5}) {
   const spawns = parseEntities(entities).filter(entity => /^info_player_(terrorist|counterterrorist)$/.test(entity.classname))
@@ -35,7 +48,8 @@ export async function buildMapCollision({physics, entities, voxel = .1, headroom
   const triangles = [];
   for (const node of (await new NodeIO().read(physics)).getRoot().listNodes()) {
     const mesh = node.getMesh(); if (!mesh) continue;
-    const m = node.getWorldMatrix(), group = groupOf(node.getName());
+    const m = node.getWorldMatrix(), group = physicsCollisionLabel(node.getName(), node.getExtras());
+    if (!group) continue;
     for (const primitive of mesh.listPrimitives()) {
       const position = primitive.getAttribute('POSITION'), indices = primitive.getIndices(), v = [0, 0, 0];
       const world = i => {position.getElement(i, v); return [0, 1, 2].map(a => m[a] * v[0] + m[4 + a] * v[1] + m[8 + a] * v[2] + m[12 + a]);};

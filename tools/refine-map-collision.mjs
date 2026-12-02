@@ -3,20 +3,10 @@
 import fs from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {NodeIO} from '@gltf-transform/core';
-import {mapMaterials} from './map-collision.mjs';
+import {mapMaterials, physicsCollisionLabel} from './map-collision.mjs';
 
 const CLIP = mapMaterials.length + 1, AIR = 255;
-const material = name => 1 + mapMaterials.indexOf(/glass/.test(name) ? 'glass' : /grate|chainlink/.test(name) ? 'grate'
-  : /metal/.test(name) ? 'metal' : /wood|cardboard|crate|plastic|carpet|sheetrock/.test(name) ? 'wood' : 'concrete');
-
-export function physicsCollisionLabel(name, extras = {}) {
-  const flags = extras.InteractAs ?? [];
-  if (flags.length && !flags.some(flag => ['solid', 'window', 'playerclip', 'npcclip', 'passbullets'].includes(flag))) {
-    if (flags.every(flag => ['csgo_grenadeclip', 'blocklight', 'blocksound'].includes(flag))) return 0;
-    throw new Error(`Unsupported physics interaction: ${flags.join(', ')}`);
-  }
-  return /passbullets|playerclip|npcclip/.test(name) ? CLIP : material(extras.SurfaceProperty ?? name);
-}
+export {physicsCollisionLabel};
 
 // Clipping before sampling bounds the work even for native triangles spanning the whole map.
 export function clipTriangle(points, min, max) {

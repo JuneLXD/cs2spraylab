@@ -38,6 +38,7 @@ import {fullyOccluded} from './visibility';
 import {muzzleAnchor, viewMuzzleToWorld} from './tracers';
 import type {SpatialSound} from '../spatial-audio';
 import {applyViewmodelRecoil, recoilView} from '../view-recoil';
+import {loadShotMesh} from './shot-mesh';
 import {ViewmodelMotion, burstMotion} from '../viewmodel-motion';
 import {followCrosshairDirection, followCrosshairOffset} from '../crosshair-follow';
 import {RoundFlow, deathView, deathFeet} from './round-flow';
@@ -348,9 +349,12 @@ export class DuelEngine {
   private loadWorkshopModel() {
     const map = this.workshop?.workshop;
     if (!map) return;
+    // Bullets trace the map's native physics surfaces (tools/map-shot-mesh.mjs). The map only counts as loaded, and
+    // play only starts, once both the scene and these surfaces are in, so no shot uses the voxel boxes alone.
+    const shots = map.shots ? loadShotMesh(map.name, map.shots) : Promise.resolve(undefined);
     const loader = new GLTFLoader();
     loader.setMeshoptDecoder(MeshoptDecoder);
-    loader.loadAsync(map.model).then(async ({scene}) => {
+    Promise.all([loader.loadAsync(map.model), shots]).then(async ([{scene}]) => {
       try {await applyMapPresentation(scene, map.name, this.renderer.capabilities.getMaxAnisotropy());}
       catch (error) {disposeResources([scene]); throw error;}
       if (this.disposed) {disposeResources([scene]); return;}
@@ -360,7 +364,7 @@ export class DuelEngine {
       this.scene.add(scene); this.workshopModel = scene;
       this.report();
     }).catch(() => {
-      if (!this.disposed) this.onError(`The ${map.name} map model is unavailable. Run node tools/import-map.mjs with the map's .vpk, then reload.`);
+      if (!this.disposed) this.onError(`The ${map.name} map model or its bullet collision is unavailable. Run node tools/import-map.mjs with the map's .vpk, then reload.`);
     });
   }
 

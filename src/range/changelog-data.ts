@@ -554,6 +554,11 @@ export const latestChanges = {
       'Spatial audio cover routing reuses flat AABB bounds and scratch buffers, bot awareness checks use fast occlusion early-exit, and footsteps on imported maps skip linear scans over all 7k–186k map boxes.',
       'Range wall spray guides skip redundant 768×768 GPU canvas uploads during unchanged end-of-loop hold frames and static previews.',
     ]},
+    {id: 'ancient-bullet-collision', title: 'Ancient: no more invisible walls at corners', items: [
+      'Shots past the outside corner of a wall on Ancient no longer hit an invisible wall or count as a wallbang. Bullets now meet the map\'s real surfaces from CS2\'s physics, as in the game.',
+      'A wall made of several collision pieces now counts as one wall with one thickness, and two thin walls close together keep the air between them.',
+      'Grenade-only clip brushes no longer stop bullets or players, as in CS2. Ancient waits for its bullet surfaces before a round starts.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

@@ -5,6 +5,7 @@ import type {Hitgroup} from './types';
 import nativeSurfaces from './native-surface-fixture.json';
 import {traceHitboxes, type HitCapsule} from './hitboxes';
 import {armorDamage, truncate} from './damage';
+import {shotMeshFor, shotHits, type ShotSurfaceHit} from './shot-mesh';
 
 export type PenetrationMaterial = 'concrete' | 'metal' | 'wood' | 'plastic' | 'glass' | 'grate' | 'water' | 'flesh';
 export type PenetrationSolid = {
@@ -24,7 +25,7 @@ export type PenetrationStats = {
 };
 export type BulletRayRequest = {
   origin: Vec; direction: Vec; range: number; equipment?: Equipment; stats?: PenetrationStats;
-  arena: {solids: readonly PenetrationSolid[]}; actors: readonly PenetrationActor[];
+  arena: {solids: readonly PenetrationSolid[]; workshop?: {name: string}}; actors: readonly PenetrationActor[];
   shooterId?: number; shooterSide?: string; maxPenetrations?: number;
   // Trainer policy: never damage teammates. Zero makes friendly flesh opaque.
   friendlyFleshPenetration?: number;
@@ -156,6 +157,49 @@ export function damageThroughSurface(remainingDamage: number, weapon: Equipment 
     lostDamage: penetrated ? loss : Math.max(0, remainingDamage)};
 }
 
+type ClippableCrossing = Interval & {solid: PenetrationSolid};
+const JOIN = 1e-6, SURFACE_PAD = .005;
+
+/**
+ * Imported maps: touching voxel boxes along the ray form one run, and the native physics surfaces inside it decide
+ * where solid really is (CS2 traces bullets against physics). The outward-wound surfaces are walked in order: a stretch
+ * from entering to leaving is one crossing, so a wall built from several boxes is one thickness and two thin walls
+ * whose voxels touch keep the air between them. A run without a physics surface is voxel overhang past a corner, not a
+ * wall, and is dropped. A stretch that never leaves (open or single-sided geometry) ends at the boxes' far side.
+ */
+export function clipToShotMesh<T extends ClippableCrossing>(crossings: readonly T[],
+  surfaces: (from: number, to: number) => readonly ShotSurfaceHit[]): T[] {
+  const sorted = [...crossings].sort((a, b) => a.entry - b.entry), out: T[] = [];
+  for (let i = 0; i < sorted.length;) {
+    let exit = sorted[i].exit, j = i + 1;
+    while (j < sorted.length && sorted[j].entry <= exit + JOIN) {exit = Math.max(exit, sorted[j].exit); j++;}
+    const run = sorted.slice(i, j), entry = run[0].entry;
+    i = j;
+    const hits = surfaces(Math.max(0, entry - SURFACE_PAD), exit + SURFACE_PAD);
+    if (!hits.length) continue;
+    const owner = (at: number) => run.find(c => c.entry <= at + SURFACE_PAD && c.exit >= at - SURFACE_PAD) ?? run[0];
+    let depth = 0, open: {distance: number; normal: Vec} | undefined;
+    // A ray that begins inside this run starts in solid: its first stretch opens at the run's entry.
+    if (!hits[0].entering && entry < SURFACE_PAD) {open = {distance: Math.max(0, entry), normal: run[0].entryNormal}; depth = 1;}
+    for (const hit of hits) {
+      if (hit.entering || !open) {
+        // A one-sided surface seen from behind is still a surface where the bullet strikes.
+        if (!open) open = hit.entering ? hit : {distance: hit.distance, normal: {x: -hit.normal.x, y: -hit.normal.y, z: -hit.normal.z}};
+        depth++;
+      } else {
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) {
+          out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal, exit: hit.distance, exitNormal: hit.normal});
+          open = undefined;
+        }
+      }
+    }
+    if (open) out.push({...owner(open.distance), entry: Math.max(0, open.distance), entryNormal: open.normal,
+      exit: Math.max(exit, open.distance + 1e-4), exitNormal: run[run.length - 1].exitNormal});
+  }
+  return out;
+}
+
 export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
   const {origin, arena, actors} = request;
   const length = Math.hypot(request.direction.x, request.direction.y, request.direction.z);
@@ -177,10 +221,13 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
   type ActorCrossing = {kind: 'actor'; actor: PenetrationActor; entry: number; exit: number; group: Hitgroup};
   type Crossing = SolidCrossing | ActorCrossing;
   const crossings: Crossing[] = [];
+  const solidCrossings: SolidCrossing[] = [];
   forEachShotRaySolid(origin, direction, arena.solids, range, (solid, surfaceId) => {
     const interval = raySolidInterval(origin, direction, solid);
-    if (interval && interval.entry <= range) crossings.push({...interval, kind: 'surface', solid, surfaceId});
+    if (interval && interval.entry <= range) solidCrossings.push({...interval, kind: 'surface', solid, surfaceId});
   });
+  const mesh = shotMeshFor(arena.workshop?.name);
+  crossings.push(...(mesh ? clipToShotMesh(solidCrossings, (from, to) => shotHits(mesh, origin, direction, from, to)) : solidCrossings));
   for (const actor of actors) {
     if (!actor.alive || actor.id === request.shooterId) continue;
     const interval = request.physicalActorIntervals === undefined ? actorInterval(origin, direction, actor, range)
