@@ -282,4 +282,23 @@ describe('corpse rig on the native skeleton', () => {
     expect(f.model.getObjectByName('head_0')!.getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(restHeadY, 4);
     f.animator.dispose();
   });
+  it('shares cached motion clip templates across different mounted weapon meshes', () => {
+    const mkRig = (weaponNode: string) => {
+      const root = new THREE.Group(), spine = new THREE.Bone(), gun = new THREE.Object3D();
+      spine.name = 'spine_2'; gun.name = weaponNode; root.add(spine); spine.add(gun);
+      return root;
+    };
+    const clip = new THREE.AnimationClip('animation/anims/world/rifle/idle_rifle', 1, [
+      new THREE.QuaternionKeyframeTrack('spine_2.quaternion', [0, 1], [0, 0, 0, 1, 0, .1, 0, Math.sqrt(.99)]),
+    ]);
+    const clips = [clip];
+    const a1 = new DuelAnimator(mkRig('weapon_rif_ak47'), clips, 0, 'ak47');
+    const a2 = new DuelAnimator(mkRig('weapon_snip_awp'), clips, 0, 'awp');
+    const c1 = (a1 as unknown as {clipMap: Map<string, THREE.AnimationClip>}).clipMap.get('idle_rifle');
+    const c2 = (a2 as unknown as {clipMap: Map<string, THREE.AnimationClip>}).clipMap.get('idle_rifle');
+    expect(c1).toBeDefined();
+    expect(c2).toBe(c1);
+    expect(c1!.tracks[0]).toBe(clip.tracks[0]);
+    a1.dispose(); a2.dispose();
+  });
 });
