@@ -46,11 +46,14 @@ export class SprayDemonstration {
   mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   points: PlotPoint[] = [];
   cycle = .1; start = 0; lastFrame = -1;
+  private lastPose = '';
+  private ctx: CanvasRenderingContext2D | null;
   motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   reducedMotion = this.motionQuery.matches;
-  motionChanged = () => { this.reducedMotion = this.motionQuery.matches; this.lastFrame = -1; };
+  motionChanged = () => { this.reducedMotion = this.motionQuery.matches; this.lastFrame = -1; this.lastPose = ''; };
   constructor(public kind: DemonstrationKind = 'impact') {
     this.canvas.width = this.canvas.height = this.base.width = this.base.height = SIZE;
+    this.ctx = this.canvas.getContext('2d');
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.generateMipmaps = false; this.texture.minFilter = THREE.LinearFilter;
@@ -61,7 +64,7 @@ export class SprayDemonstration {
     this.motionQuery.addEventListener('change', this.motionChanged);
   }
   setPattern(weapon: Weapon, pattern: readonly Angle[], cycle: number, time: number, invertY = false, axes?: MouseAxes) {
-    this.points = layoutSprayPattern(pattern, this.kind, invertY, axes); this.cycle = cycle; this.start = time; this.lastFrame = -1;
+    this.points = layoutSprayPattern(pattern, this.kind, invertY, axes); this.cycle = cycle; this.start = time; this.lastFrame = -1; this.lastPose = '';
     const ctx = this.base.getContext('2d')!;
     ctx.fillStyle = '#192b2c'; ctx.fillRect(0, 0, SIZE, SIZE);
     ctx.strokeStyle = '#536d6a'; ctx.lineWidth = 3; ctx.strokeRect(12, 12, SIZE - 24, SIZE - 24);
@@ -90,7 +93,11 @@ export class SprayDemonstration {
     if (frame === this.lastFrame) return;
     this.lastFrame = frame;
     const { index, fraction } = sprayPlayback(time - this.start, this.points.length, this.cycle, staticPreview);
-    const ctx = this.canvas.getContext('2d')!;
+    const poseKey = `${index}:${Math.round(fraction * 64)}`;
+    if (poseKey === this.lastPose) return;
+    this.lastPose = poseKey;
+    const ctx = this.ctx ?? (this.ctx = this.canvas.getContext('2d'));
+    if (!ctx) return;
     ctx.drawImage(this.base, 0, 0); this.path(ctx, index, GUIDE_COLORS.now, 7);
     const p = this.points[index], next = this.points[Math.min(index + 1, this.points.length - 1)];
     const cursor = { x: p.x + (next.x - p.x) * fraction, y: p.y + (next.y - p.y) * fraction };

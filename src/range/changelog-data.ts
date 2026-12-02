@@ -549,6 +549,11 @@ export const latestChanges = {
       'Switching burst mode on the Glock or FAMAS now tips the weapon briefly, as in CS2, and holds it slightly lower while burst mode is on.',
       'It matches CS2\'s own code exactly on 590 test frames, including switching while running. Shots, timing and accuracy are unchanged.',
     ]},
+    {id: 'routing-and-audio-perf', title: 'Smoother bot routing, footsteps & range guides', items: [
+      'Bot grid pathfinding on large maps now uses an incremental resumable BFS over flat CSR obstacle buckets instead of flood-filling the entire map on every new start cell, keeping routes bit-identical while cutting roaming tick spikes.',
+      'Spatial audio cover routing reuses flat AABB bounds and scratch buffers, bot awareness checks use fast occlusion early-exit, and footsteps on imported maps skip linear scans over all 7k–186k map boxes.',
+      'Range wall spray guides skip redundant 768×768 GPU canvas uploads during unchanged end-of-loop hold frames and static previews.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

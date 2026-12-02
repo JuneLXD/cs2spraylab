@@ -41,6 +41,62 @@ describe('bounded cover propagation', () => {
       for (const [time] of taps) expect(time).toBeLessThan(.3);
     }
   });
+  it('matches reference slab-AABB and Dijkstra routing across 128 seeded cover boxes', () => {
+    let state = 13579;
+    const rand = () => {state = (state * 1664525 + 1013904223) >>> 0; return state / 0x100000000;};
+    const boxes = Array.from({length: 128}, () => ({
+      center: {x: (rand() - .5) * 30, y: 1.5, z: (rand() - .5) * 30},
+      size: {x: .8 + rand() * 3.5, y: 3, z: .8 + rand() * 3.5},
+    }));
+    const refBlocked = (a: {x: number; y: number; z: number}, b: {x: number; y: number; z: number}, box: typeof boxes[number]) => {
+      let near = 0, far = 1;
+      for (const axis of ['x', 'y', 'z'] as const) {
+        const min = box.center[axis] - box.size[axis] / 2, max = box.center[axis] + box.size[axis] / 2, delta = b[axis] - a[axis];
+        if (Math.abs(delta) < 1e-9) {if (a[axis] <= min || a[axis] >= max) return false;}
+        else {
+          const x = (min - a[axis]) / delta, y = (max - a[axis]) / delta;
+          near = Math.max(near, Math.min(x, y)); far = Math.min(far, Math.max(x, y));
+          if (far <= near) return false;
+        }
+      }
+      return far > .001 && near < .999;
+    };
+    const scene = new AcousticScene(boxes, 'warehouse');
+    for (let q = 0; q < 60; q++) {
+      const listener = {x: (rand() - .5) * 34, y: 1.6, z: (rand() - .5) * 34};
+      const source = {x: (rand() - .5) * 34, y: 1.6, z: (rand() - .5) * 34};
+      const actual = scene.resolve(listener, source, q);
+      const blockers = boxes.filter(box => refBlocked(source, listener, box)).slice(0, 3);
+      const direct = Math.hypot(listener.x - source.x, listener.y - source.y, listener.z - source.z);
+      if (!blockers.length) {
+        expect(actual.routed).toBe(false); expect(actual.gain).toBe(1); expect(actual.distance).toBe(direct);
+      } else {
+        const nodes = [source, listener, ...blockers.flatMap(box => {
+          const hx = box.size.x / 2 + .08, hz = box.size.z / 2 + .08, y = Math.max(source.y, listener.y);
+          return [{x: box.center.x - hx, y, z: box.center.z - hz}, {x: box.center.x - hx, y, z: box.center.z + hz},
+            {x: box.center.x + hx, y, z: box.center.z - hz}, {x: box.center.x + hx, y, z: box.center.z + hz},
+            {x: box.center.x, y: box.center.y + box.size.y / 2 + .08, z: box.center.z}];
+        })];
+        const costs = nodes.map(() => Infinity), parents = nodes.map(() => -1), visited = new Set<number>();
+        costs[0] = 0;
+        for (let step = 0; step < nodes.length; step++) {
+          let best = -1;
+          for (let i = 0; i < nodes.length; i++) if (!visited.has(i) && (best < 0 || costs[i] < costs[best])) best = i;
+          if (best < 0 || !Number.isFinite(costs[best]) || best === 1) break;
+          visited.add(best);
+          for (let i = 0; i < nodes.length; i++) {
+            if (visited.has(i) || boxes.some(box => refBlocked(nodes[best], nodes[i], box))) continue;
+            const cost = costs[best] + Math.hypot(nodes[best].x - nodes[i].x, nodes[best].y - nodes[i].y, nodes[best].z - nodes[i].z);
+            if (cost < costs[i]) {costs[i] = cost; parents[i] = best;}
+          }
+        }
+        const routed = Number.isFinite(costs[1]) && costs[1] <= direct * 1.8 + 3;
+        expect(actual.routed).toBe(routed);
+        expect(actual.distance).toBe(routed ? costs[1] : direct);
+        expect(actual.apparentPosition).toEqual(routed ? nodes[parents[1]] : source);
+      }
+    }
+  });
 });
 
 describe('optional hearing spatial profile', () => {

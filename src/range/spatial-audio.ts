@@ -48,59 +48,120 @@ export function spatialChain(context: BaseAudioContext, sound: SpatialSound, pro
   return {input: filter, output: mono ?? panner, dispose: () => {filter.disconnect(); gain.disconnect(); panner.disconnect(); mono?.disconnect();}};
 }
 
-const axes = ['x', 'y', 'z'] as const;
 const distance = (a: Vec, b: Vec) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-function blocked(a: Vec, b: Vec, box: AcousticBox) {
+function blockedBox(ax: number, ay: number, az: number, dx: number, dy: number, dz: number,
+  minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number) {
   let near = 0, far = 1;
-  for (const axis of axes) {
-    const d = b[axis] - a[axis], min = box.center[axis] - box.size[axis] / 2, max = min + box.size[axis];
-    if (Math.abs(d) < 1e-9) {if (a[axis] <= min || a[axis] >= max) return false; continue;}
-    const x = (min - a[axis]) / d, y = (max - a[axis]) / d;
-    near = Math.max(near, Math.min(x, y)); far = Math.min(far, Math.max(x, y));
+  if (Math.abs(dx) < 1e-9) {if (ax <= minX || ax >= maxX) return false;}
+  else {
+    const x = (minX - ax) / dx, y = (maxX - ax) / dx;
+    const lo = x < y ? x : y, hi = x < y ? y : x;
+    if (lo > near) near = lo; if (hi < far) far = hi;
+    if (far <= near) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {if (ay <= minY || ay >= maxY) return false;}
+  else {
+    const x = (minY - ay) / dy, y = (maxY - ay) / dy;
+    const lo = x < y ? x : y, hi = x < y ? y : x;
+    if (lo > near) near = lo; if (hi < far) far = hi;
+    if (far <= near) return false;
+  }
+  if (Math.abs(dz) < 1e-9) {if (az <= minZ || az >= maxZ) return false;}
+  else {
+    const x = (minZ - az) / dz, y = (maxZ - az) / dz;
+    const lo = x < y ? x : y, hi = x < y ? y : x;
+    if (lo > near) near = lo; if (hi < far) far = hi;
     if (far <= near) return false;
   }
   return far > .001 && near < .999;
 }
 
+function anyBlocked(a: Vec, b: Vec, bounds: Float64Array, count: number) {
+  const ax = a.x, ay = a.y, az = a.z;
+  const dx = b.x - ax, dy = b.y - ay, dz = b.z - az;
+  for (let i = 0, base = 0; i < count; i++, base += 6) {
+    if (blockedBox(ax, ay, az, dx, dy, dz,
+      bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5])) return true;
+  }
+  return false;
+}
+
 /** Small visibility graph around nearby solid corners, not Source 2 acoustic portals. */
 export class AcousticScene {
   private boxes: AcousticBox[] = [];
+  private bounds = new Float64Array(0);
   private cache = new Map<string, {at: number; value: AcousticPath}>();
+  private readonly costs = new Float64Array(20);
+  private readonly parents = new Int32Array(20);
+  private readonly visited = new Uint8Array(20);
   computations = 0;
   constructor(boxes: readonly AcousticBox[] = [], readonly reverb: ReverbProfile = 'outdoor') {this.setBoxes(boxes);}
   setBoxes(boxes: readonly AcousticBox[]) {
-    this.boxes = boxes.slice(0, 128).map(box => ({center: {...box.center}, size: {...box.size}}));
+    const count = Math.min(boxes.length, 128);
+    this.boxes = new Array(count);
+    const bounds = new Float64Array(count * 6);
+    for (let i = 0; i < count; i++) {
+      const box = boxes[i], cx = box.center.x, cy = box.center.y, cz = box.center.z;
+      const sx = box.size.x, sy = box.size.y, sz = box.size.z;
+      this.boxes[i] = {center: {x: cx, y: cy, z: cz}, size: {x: sx, y: sy, z: sz}};
+      const b = i * 6;
+      bounds[b] = cx - sx / 2; bounds[b + 1] = cy - sy / 2; bounds[b + 2] = cz - sz / 2;
+      bounds[b + 3] = cx + sx / 2; bounds[b + 4] = cy + sy / 2; bounds[b + 5] = cz + sz / 2;
+    }
+    this.bounds = bounds;
     this.cache.clear();
   }
   resolve(listener: Vec, source: Vec, now = 0): AcousticPath {
-    const key = [listener, source].flatMap(p => axes.map(axis => Math.round(p[axis] * 4))).join(',');
+    const key = `${Math.round(listener.x * 4)},${Math.round(listener.y * 4)},${Math.round(listener.z * 4)},${Math.round(source.x * 4)},${Math.round(source.y * 4)},${Math.round(source.z * 4)}`;
     const cached = this.cache.get(key);
     if (cached && now >= cached.at && now - cached.at < .1) return {...cached.value, apparentPosition: {...cached.value.apparentPosition}};
     this.computations++;
     const direct = distance(listener, source);
-    const blockers = this.boxes.filter(box => blocked(source, listener, box));
+    const bounds = this.bounds, boxCount = this.boxes.length;
+    const sx = source.x, sy = source.y, sz = source.z;
+    const dx = listener.x - sx, dy = listener.y - sy, dz = listener.z - sz;
+    let b0 = -1, b1 = -1, b2 = -1, blockerCount = 0;
+    for (let i = 0, base = 0; i < boxCount; i++, base += 6) {
+      if (blockedBox(sx, sy, sz, dx, dy, dz,
+        bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5])) {
+        if (blockerCount === 0) b0 = i;
+        else if (blockerCount === 1) b1 = i;
+        else if (blockerCount === 2) b2 = i;
+        blockerCount++;
+        if (blockerCount >= 3) break;
+      }
+    }
     let value: AcousticPath = {distance: direct, gain: 1, lowpass: 18000,
       delay: Math.min(.18, direct / 343), apparentPosition: {...source}, routed: false, reverb: this.reverb};
-    if (blockers.length) {
-      const nodes: Vec[] = [{...source}, {...listener}];
-      for (const box of blockers.slice(0, 3)) {
-        const y = Math.max(source.y, listener.y);
-        for (const x of [-1, 1]) for (const z of [-1, 1]) nodes.push({
-          x: box.center.x + x * (box.size.x / 2 + .08), y,
-          z: box.center.z + z * (box.size.z / 2 + .08)});
-        nodes.push({x: box.center.x, y: box.center.y + box.size.y / 2 + .08, z: box.center.z});
+    if (blockerCount > 0) {
+      const nodes: Vec[] = [{x: sx, y: sy, z: sz}, {x: listener.x, y: listener.y, z: listener.z}];
+      const y = Math.max(sy, listener.y);
+      for (let k = 0; k < blockerCount; k++) {
+        const box = this.boxes[k === 0 ? b0 : k === 1 ? b1 : b2];
+        const hx = box.size.x / 2 + .08, hz = box.size.z / 2 + .08;
+        nodes.push(
+          {x: box.center.x - hx, y, z: box.center.z - hz},
+          {x: box.center.x - hx, y, z: box.center.z + hz},
+          {x: box.center.x + hx, y, z: box.center.z - hz},
+          {x: box.center.x + hx, y, z: box.center.z + hz},
+          {x: box.center.x, y: box.center.y + box.size.y / 2 + .08, z: box.center.z},
+        );
       }
-      const costs = nodes.map(() => Infinity), parents = nodes.map(() => -1), visited = new Set<number>();
+      const n = nodes.length;
+      const costs = this.costs, parents = this.parents, visited = this.visited;
+      for (let i = 0; i < n; i++) {costs[i] = Infinity; parents[i] = -1; visited[i] = 0;}
       costs[0] = 0;
-      for (let step = 0; step < nodes.length; step++) {
+      for (let step = 0; step < n; step++) {
         let best = -1;
-        for (let i = 0; i < nodes.length; i++) if (!visited.has(i) && (best < 0 || costs[i] < costs[best])) best = i;
+        for (let i = 0; i < n; i++) if (!visited[i] && (best < 0 || costs[i] < costs[best])) best = i;
         if (best < 0 || !Number.isFinite(costs[best]) || best === 1) break;
-        visited.add(best);
-        for (let i = 0; i < nodes.length; i++) {
-          if (visited.has(i) || this.boxes.some(box => blocked(nodes[best], nodes[i], box))) continue;
-          const cost = costs[best] + distance(nodes[best], nodes[i]);
-          if (cost < costs[i]) {costs[i] = cost; parents[i] = best;}
+        visited[best] = 1;
+        const fromNode = nodes[best], baseCost = costs[best];
+        for (let i = 0; i < n; i++) {
+          if (visited[i]) continue;
+          const cost = baseCost + distance(fromNode, nodes[i]);
+          if (cost >= costs[i] || anyBlocked(fromNode, nodes[i], bounds, boxCount)) continue;
+          costs[i] = cost; parents[i] = best;
         }
       }
       const routed = Number.isFinite(costs[1]) && costs[1] <= direct * 1.8 + 3;

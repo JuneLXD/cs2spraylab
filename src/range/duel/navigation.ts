@@ -4,14 +4,14 @@ import {blocksMovement, environmentSolids, type EnvironmentState} from './enviro
 
 const CELL = .7;
 const RADIUS = .49;
-type RouteTree = {parent: Int32Array; rank: Int32Array};
+type RouteTree = {parent: Int32Array; rank: Int32Array; queue: Int32Array; head: number; tail: number};
 const masks = new WeakMap<readonly Solid[], {state?: EnvironmentState; count: number; minX: number; maxX: number; minZ: number; maxZ: number;
   nx: number; nz: number; blocked: Uint8Array; trees: Map<string, RouteTree>}>();
 
 // Imported maps have thousands of collision boxes: keep the ground obstacles and a
-// coarse bucket index per solids array / environment revision instead of refiltering per probe.
+// coarse CSR bucket index per solids array / environment revision instead of refiltering per probe.
 const BUCKET = 2, MARGIN = .6;
-type Obstacles = {list: readonly Solid[]; nx: number; nz: number; buckets: Solid[][]};
+type Obstacles = {count: number; bounds: Float64Array; nx: number; nz: number; bucketOffsets: Int32Array; bucketData: Int32Array};
 const obstacleCache = new WeakMap<readonly Solid[], {state?: EnvironmentState; count: number; minX: number; maxX: number; minZ: number; maxZ: number; obstacles: Obstacles}>();
 function groundObstacles(arena: Arena, state?: EnvironmentState): Obstacles {
   const cached = obstacleCache.get(arena.solids);
@@ -20,31 +20,76 @@ function groundObstacles(arena: Arena, state?: EnvironmentState): Obstacles {
     return cached.obstacles;
   }
   const resolved = environmentSolids(arena, state);
-  const list: Solid[] = [];
   const ceiling = 72 * UNIT;
+  const list: Solid[] = [];
   for (let i = 0; i < resolved.length; i++) {
     const solid = resolved[i];
     if (blocksMovement(solid) && solid.center.y + solid.size.y / 2 > 1e-8 && solid.center.y - solid.size.y / 2 < ceiling) list.push(solid);
   }
+  const count = list.length;
+  const bounds = new Float64Array(count * 4);
   const nx = Math.max(1, Math.ceil((arena.maxX - arena.minX) / BUCKET)), nz = Math.max(1, Math.ceil((arena.maxZ - arena.minZ) / BUCKET));
-  const buckets: Solid[][] = Array.from({length: nx * nz}, () => []);
-  const column = (x: number) => Math.max(0, Math.min(nx - 1, Math.floor((x - arena.minX) / BUCKET)));
-  const row = (z: number) => Math.max(0, Math.min(nz - 1, Math.floor((z - arena.minZ) / BUCKET)));
-  for (const solid of list) {
-    const x0 = column(solid.center.x - solid.size.x / 2 - MARGIN), x1 = column(solid.center.x + solid.size.x / 2 + MARGIN);
-    const z0 = row(solid.center.z - solid.size.z / 2 - MARGIN), z1 = row(solid.center.z + solid.size.z / 2 + MARGIN);
-    for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) buckets[z * nx + x].push(solid);
+  const cellCount = nx * nz;
+  const counts = new Int32Array(cellCount);
+  const minX = arena.minX, minZ = arena.minZ;
+  for (let i = 0; i < count; i++) {
+    const solid = list[i], cx = solid.center.x, cz = solid.center.z, hx = solid.size.x / 2, hz = solid.size.z / 2;
+    const b = i * 4;
+    bounds[b] = cx; bounds[b + 1] = cz; bounds[b + 2] = hx; bounds[b + 3] = hz;
+    let x0 = Math.floor((cx - hx - MARGIN - minX) / BUCKET), x1 = Math.floor((cx + hx + MARGIN - minX) / BUCKET);
+    let z0 = Math.floor((cz - hz - MARGIN - minZ) / BUCKET), z1 = Math.floor((cz + hz + MARGIN - minZ) / BUCKET);
+    if (x0 < 0) x0 = 0; else if (x0 >= nx) x0 = nx - 1;
+    if (x1 < 0) x1 = 0; else if (x1 >= nx) x1 = nx - 1;
+    if (z0 < 0) z0 = 0; else if (z0 >= nz) z0 = nz - 1;
+    if (z1 < 0) z1 = 0; else if (z1 >= nz) z1 = nz - 1;
+    for (let z = z0; z <= z1; z++) {
+      const row = z * nx;
+      for (let x = x0; x <= x1; x++) counts[row + x]++;
+    }
   }
-  const obstacles = {list, nx, nz, buckets};
+  const bucketOffsets = new Int32Array(cellCount + 1);
+  for (let c = 0; c < cellCount; c++) bucketOffsets[c + 1] = bucketOffsets[c] + counts[c];
+  const bucketData = new Int32Array(bucketOffsets[cellCount]);
+  const cursor = new Int32Array(bucketOffsets.subarray(0, cellCount));
+  for (let i = 0; i < count; i++) {
+    const b = i * 4, cx = bounds[b], cz = bounds[b + 1], hx = bounds[b + 2], hz = bounds[b + 3];
+    let x0 = Math.floor((cx - hx - MARGIN - minX) / BUCKET), x1 = Math.floor((cx + hx + MARGIN - minX) / BUCKET);
+    let z0 = Math.floor((cz - hz - MARGIN - minZ) / BUCKET), z1 = Math.floor((cz + hz + MARGIN - minZ) / BUCKET);
+    if (x0 < 0) x0 = 0; else if (x0 >= nx) x0 = nx - 1;
+    if (x1 < 0) x1 = 0; else if (x1 >= nx) x1 = nx - 1;
+    if (z0 < 0) z0 = 0; else if (z0 >= nz) z0 = nz - 1;
+    if (z1 < 0) z1 = 0; else if (z1 >= nz) z1 = nz - 1;
+    for (let z = z0; z <= z1; z++) {
+      const row = z * nx;
+      for (let x = x0; x <= x1; x++) bucketData[cursor[row + x]++] = i;
+    }
+  }
+  const obstacles: Obstacles = {count, bounds, nx, nz, bucketOffsets, bucketData};
   obstacleCache.set(arena.solids, {state, count: arena.solids.length, minX: arena.minX, maxX: arena.maxX, minZ: arena.minZ, maxZ: arena.maxZ, obstacles});
   return obstacles;
 }
 function blocked(x: number, z: number, arena: Arena, obstacles: Obstacles, radius = RADIUS) {
   if (x < arena.minX + radius || x > arena.maxX - radius || z < arena.minZ + radius || z > arena.maxZ - radius) return true;
-  const column = Math.max(0, Math.min(obstacles.nx - 1, Math.floor((x - arena.minX) / BUCKET)));
-  const row = Math.max(0, Math.min(obstacles.nz - 1, Math.floor((z - arena.minZ) / BUCKET)));
-  const nearby = radius <= MARGIN ? obstacles.buckets[row * obstacles.nx + column] : obstacles.list;
-  return nearby.some(({center, size}) => Math.abs(x - center.x) < size.x / 2 + radius && Math.abs(z - center.z) < size.z / 2 + radius);
+  const bounds = obstacles.bounds;
+  if (radius <= MARGIN) {
+    let col = Math.floor((x - arena.minX) / BUCKET), row = Math.floor((z - arena.minZ) / BUCKET);
+    if (col < 0) col = 0; else if (col >= obstacles.nx) col = obstacles.nx - 1;
+    if (row < 0) row = 0; else if (row >= obstacles.nz) row = obstacles.nz - 1;
+    const cell = row * obstacles.nx + col;
+    const from = obstacles.bucketOffsets[cell], to = obstacles.bucketOffsets[cell + 1];
+    const data = obstacles.bucketData;
+    for (let p = from; p < to; p++) {
+      const b = data[p] * 4;
+      if (Math.abs(x - bounds[b]) < bounds[b + 2] + radius && Math.abs(z - bounds[b + 1]) < bounds[b + 3] + radius) return true;
+    }
+    return false;
+  }
+  const count = obstacles.count;
+  for (let i = 0; i < count; i++) {
+    const b = i * 4;
+    if (Math.abs(x - bounds[b]) < bounds[b + 2] + radius && Math.abs(z - bounds[b + 1]) < bounds[b + 3] + radius) return true;
+  }
+  return false;
 }
 
 /** Whether an actor-sized hull can stand at this point without touching the navigation margin. */
@@ -88,7 +133,10 @@ export function routeTo(start: Vec, goal: Vec, arena: Arena, state?: Environment
     mask.minX !== arena.minX || mask.maxX !== arena.maxX || mask.minZ !== arena.minZ || mask.maxZ !== arena.maxZ ||
     mask.nx !== nx || mask.nz !== nz) {
     const cells = new Uint8Array(nx * nz), obstacles = groundObstacles(arena, state);
-    for (let id = 0; id < cells.length; id++) {const p = coords(id); cells[id] = Number(blocked(p.x, p.z, arena, obstacles));}
+    for (let z = 0, id = 0; z < nz; z++) {
+      const wz = arena.minZ + (z + .5) * CELL;
+      for (let x = 0; x < nx; x++, id++) cells[id] = blocked(arena.minX + (x + .5) * CELL, wz, arena, obstacles) ? 1 : 0;
+    }
     mask = {state, count: arena.solids.length, minX: arena.minX, maxX: arena.maxX, minZ: arena.minZ, maxZ: arena.maxZ, nx, nz, blocked: cells, trees: new Map()};
     masks.set(arena.solids, mask);
   }
@@ -128,28 +176,76 @@ export function routeTo(start: Vec, goal: Vec, arena: Arena, state?: Environment
   const key = roots.join(',');
   let tree = mask.trees.get(key);
   if (!tree) {
-    const queue = [...roots], parent = new Int32Array(nx * nz).fill(-1), rank = new Int32Array(nx * nz).fill(-1);
-    queue.forEach((id, order) => {rank[id] = order;});
-    // Round validation reuses the same starts for many goals. Preserve exact
-    // cardinal BFS discovery order while retaining at most eight route trees.
-    for (let head = 0; head < queue.length && head < nx * nz; head++) {
-      const here = queue[head], x = here % nx, z = Math.floor(here / nx);
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const nextX = x + dx, nextZ = z + dz;
-        if (nextX < 0 || nextX >= nx || nextZ < 0 || nextZ >= nz) continue;
-        const next = index(nextX, nextZ);
-        if (rank[next] >= 0 || mask.blocked[next]) continue;
-        // Cardinal cells are closer than the inflated minimum obstacle width.
-        // No diagonal links cut a corner; smoothing still uses swept checks.
-        rank[next] = queue.length; parent[next] = here; queue.push(next);
-      }
+    const total = nx * nz;
+    const queue = new Int32Array(total), parent = new Int32Array(total).fill(-1), rank = new Int32Array(total).fill(-1);
+    let tail = 0;
+    for (let i = 0; i < roots.length; i++) {
+      const id = roots[i];
+      rank[id] = tail;
+      queue[tail++] = id;
     }
-    tree = {parent, rank};
+    tree = {parent, rank, queue, head: 0, tail};
     if (mask.trees.size >= 8) mask.trees.delete(mask.trees.keys().next().value!);
     mask.trees.set(key, tree);
   }
+  const {parent, rank, queue} = tree;
+  const blockedCells = mask.blocked;
   let last = -1;
-  for (const end of ends) if (tree.rank[end] >= 0 && (last < 0 || tree.rank[end] < tree.rank[last])) last = end;
+  for (let i = 0; i < ends.length; i++) {
+    const end = ends[i];
+    if (rank[end] >= 0 && (last < 0 || rank[end] < rank[last])) last = end;
+  }
+  // Incremental resumable BFS: stops on the frontier that discovers the first goal cell (which is
+  // guaranteed to have minimum discovery rank), and resumes cleanly if another goal reuses the same start.
+  if (last < 0 && tree.head < tree.tail) {
+    let minEnd = ends[0], maxEnd = ends[0];
+    for (let i = 1; i < ends.length; i++) {
+      const end = ends[i];
+      if (end < minEnd) minEnd = end;
+      if (end > maxEnd) maxEnd = end;
+    }
+    let head = tree.head, tail = tree.tail;
+    let found = false;
+    while (head < tail && !found) {
+      const here = queue[head++];
+      const x = here % nx, z = (here - x) / nx;
+      // Preserve exact cardinal BFS discovery order: +x, -x, +z, -z.
+      if (x + 1 < nx) {
+        const next = here + 1;
+        if (rank[next] < 0 && !blockedCells[next]) {
+          rank[next] = tail; parent[next] = here; queue[tail++] = next;
+          if (next >= minEnd && next <= maxEnd && ends.includes(next)) found = true;
+        }
+      }
+      if (x > 0) {
+        const next = here - 1;
+        if (rank[next] < 0 && !blockedCells[next]) {
+          rank[next] = tail; parent[next] = here; queue[tail++] = next;
+          if (next >= minEnd && next <= maxEnd && ends.includes(next)) found = true;
+        }
+      }
+      if (z + 1 < nz) {
+        const next = here + nx;
+        if (rank[next] < 0 && !blockedCells[next]) {
+          rank[next] = tail; parent[next] = here; queue[tail++] = next;
+          if (next >= minEnd && next <= maxEnd && ends.includes(next)) found = true;
+        }
+      }
+      if (z > 0) {
+        const next = here - nx;
+        if (rank[next] < 0 && !blockedCells[next]) {
+          rank[next] = tail; parent[next] = here; queue[tail++] = next;
+          if (next >= minEnd && next <= maxEnd && ends.includes(next)) found = true;
+        }
+      }
+    }
+    tree.head = head;
+    tree.tail = tail;
+    for (let i = 0; i < ends.length; i++) {
+      const end = ends[i];
+      if (rank[end] >= 0 && (last < 0 || rank[end] < rank[last])) last = end;
+    }
+  }
   if (last < 0) return [];
   const path: Vec[] = [];
   for (let at = last; at >= 0; at = tree.parent[at]) {

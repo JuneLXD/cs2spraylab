@@ -96,6 +96,18 @@ export type DuelStatus = {
 
 const v3 = (point: Vec) => new THREE.Vector3(point.x, point.y, point.z);
 const surface = (color: string, roughness = .86) => new THREE.MeshStandardMaterial({color, roughness});
+const footstepSurfaceCache = new WeakMap<readonly Solid[], {length: number; special: boolean}>();
+function hasSpecialFootstepSurface(solids: readonly Solid[]) {
+  const cached = footstepSurfaceCache.get(solids);
+  if (cached && cached.length === solids.length) return cached.special;
+  let special = false;
+  for (let i = 0; i < solids.length; i++) {
+    const kind = solids[i].kind;
+    if (kind === 'crate' || kind === 'cargo') {special = true; break;}
+  }
+  footstepSurfaceCache.set(solids, {length: solids.length, special});
+  return special;
+}
 
 type ViewModel = {scene: THREE.Object3D; animation: ViewAnimation; muzzle?: THREE.Object3D};
 
@@ -1139,7 +1151,7 @@ export class DuelEngine {
     const endpoint=(shotId:number,point:Vec)=>{
       const points=endpoints.get(shotId)??[];points.push(point);endpoints.set(shotId,points);
     };
-    const player = this.sim.snapshot()[0];
+    const playerPosition = this.sim.actors[0].position;
     for (const event of events) {
       if(event.kind==='action') {
         const actor=this.sim.actors[event.actorId],local=event.actorId===0;
@@ -1171,13 +1183,15 @@ export class DuelEngine {
         this.audio.playAction(event.actorId,event.equipment,event.alternate?'fire-alt':'fire',this.sim.time,
           {local:event.actorId===0,volume:this.settings.volume,spatial:location});
       } else if (event.kind === 'sound') {
-        const dx = event.point.x - player.position.x, dz = event.point.z - player.position.z;
+        const dx = event.point.x - playerPosition.x, dz = event.point.z - playerPosition.z;
         const distance = Math.hypot(dx, dz);
         const own = event.actorId === 0;
         if (distance < FOOTSTEP_RANGE) {
           const point = {...event.point, y: (this.sim.actors[event.actorId]?.feet ?? 0) + .06};
-          const support = this.sim.arena.solids.find(solid => Math.abs(solid.center.y + solid.size.y / 2 - point.y + .06) < .05 &&
-            Math.abs(point.x - solid.center.x) < solid.size.x / 2 + .2 && Math.abs(point.z - solid.center.z) < solid.size.z / 2 + .2);
+          const support = hasSpecialFootstepSurface(this.sim.arena.solids)
+            ? this.sim.arena.solids.find(solid => Math.abs(solid.center.y + solid.size.y / 2 - point.y + .06) < .05 &&
+                Math.abs(point.x - solid.center.x) < solid.size.x / 2 + .2 && Math.abs(point.z - solid.center.z) < solid.size.z / 2 + .2)
+            : undefined;
           const material = support?.kind === 'crate' ? 'wood' : support?.kind === 'cargo' ? 'metal' : 'concrete';
           this.audio.playStep(this.settings.volume, 0, event.sound === 'landing',
             own ? undefined : this.soundLocation(point, FOOTSTEP_RANGE), material);
@@ -1225,7 +1239,7 @@ export class DuelEngine {
           this.captionUntil = this.animationClock + .65;
         } else if (event.victim === 0) {
           const source = this.sim.actors[event.shooter]?.position;
-          if (source) this.damageFeedback.hit(player.position, source, event.healthDamage, this.animationClock);
+          if (source) this.damageFeedback.hit(playerPosition, source, event.healthDamage, this.animationClock);
           this.audio.playHit(event.group === 'head', event.armorDamage > 0, true, this.settings.volume);
           this.caption = `HIT -${Math.round(event.healthDamage)}`;
           this.captionUntil = this.animationClock + .65;

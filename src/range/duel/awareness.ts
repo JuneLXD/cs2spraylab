@@ -1,6 +1,6 @@
 import {UNIT, clamp, type Vec} from '../actor-physics';
 import type {SkillLevel} from './config';
-import {rayBox, traceSolid, type Arena} from './geometry';
+import {isBlockedBySolid, rayBox, type Arena} from './geometry';
 import {copyVisibleEnemy, type BotObservation, type VisibleEnemy} from './perception';
 
 export const proficiency = (level: SkillLevel) => level === '10+' ? 1 : (level - 1) / 10;
@@ -81,9 +81,9 @@ export class SightingMemory {
         if (exit.travel > MAX_KNOWN_SPEED * Math.max(0, age - reversalDelay) + .3) return false;
         const eye = observation.self.position, point = exit.point;
         const length = Math.hypot(point.x - eye.x, point.y - eye.y, point.z - eye.z);
-        return !this.arena || length < .01 || !Number.isFinite(traceSolid(eye,
+        return !this.arena || length < .01 || !isBlockedBySolid(eye,
           {x: (point.x - eye.x) / length, y: (point.y - eye.y) / length, z: (point.z - eye.z) / length},
-          this.arena, length - .02).distance);
+          this.arena, length - .02);
       });
     }
     if (!this.selected || !this.eligible.includes(this.selected)) this.selected = this.eligible[0] ?? null;
@@ -176,13 +176,15 @@ export class CueAngleChecks {
     if (!cue || time < cue.observedAt || time < cue.readyAt || time - cue.observedAt >= cue.lifetime) return null;
     if (time >= this.nextRankAt || !this.rankOrigin || groundDistance(self, this.rankOrigin) > 1) {
       this.nextRankAt = time + .2; this.rankOrigin = {...self};
+      const maxGap = Math.max(3, cue.uncertainty * 2 + 1);
       this.ranked = candidates.map(point => {
+        const gap = groundDistance(point, cue.point);
+        if (gap > maxGap) return {point, score: Infinity};
         const dx = point.x - self.x, dy = point.y - self.y, dz = point.z - self.z;
-        const length = Math.hypot(dx, dy, dz), gap = groundDistance(point, cue.point);
-        const clear = length > .1 && !Number.isFinite(traceSolid(self,
-          {x: dx / length, y: dy / length, z: dz / length}, arena, length - .02).distance);
-        return {point, score: clear && gap <= Math.max(3, cue.uncertainty * 2 + 1)
-          ? gap + length * .025 : Infinity};
+        const length = Math.hypot(dx, dy, dz);
+        const clear = length > .1 && !isBlockedBySolid(self,
+          {x: dx / length, y: dy / length, z: dz / length}, arena, length - .02);
+        return {point, score: clear ? gap + length * .025 : Infinity};
       }).filter(item => Number.isFinite(item.score)).sort((a, b) => a.score - b.score).slice(0, 3)
         .map(item => ({...item.point}));
     }
@@ -207,8 +209,8 @@ export class AngleAwareness {
       const ranked = candidates.map((point, index) => {
         const dx = point.x - self.x, dy = point.y - self.y, dz = point.z - self.z;
         const distance = Math.hypot(dx, dy, dz);
-        const clear = distance > .1 && !Number.isFinite(traceSolid(self,
-          {x: dx / distance, y: dy / distance, z: dz / distance}, arena, distance - .2).distance);
+        const clear = distance > .1 && !isBlockedBySolid(self,
+          {x: dx / distance, y: dy / distance, z: dz / distance}, arena, distance - .2);
         const separation = Math.hypot(point.x - expected.x, point.z - expected.z);
         return {point, index, score: distance < 2 || separation < 1 || skill >= .5 && !clear ? -Infinity :
           Math.min(60, time - (this.visited.get(index) ?? -60)) + (clear ? 4 : -4) * (1 - novice * .8) +
