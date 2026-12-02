@@ -1,8 +1,14 @@
 import {type Vec} from '../actor-physics';
 import type {Arena} from './geometry';
-import {traceSolid} from './geometry';
+import {isBlockedBySolid} from './geometry';
 import type {DuelActorSnapshot} from './types';
 import {observeShadows, pointInView, type EnemyShadowProxy, type SensorView, type ShadowCue} from './shadows';
+
+const SAMPLE_X = [0, -.21, .21, 0];
+const SAMPLE_Y = [1.62, 1.3, 1.3, .9];
+const SAMPLE_DUCK = [.45, .38, .38, .35];
+const scratchPoint: Vec = {x: 0, y: 0, z: 0};
+const scratchDir: Vec = {x: 0, y: 0, z: 0};
 
 export type VisibleEnemy = {id: number; aimPoint: Vec; bodyPoint?: Vec; position: Vec};
 export type BotObservation = {time: number; self: DuelActorSnapshot; visible: VisibleEnemy | null;
@@ -21,27 +27,29 @@ export function observeBot(time: number, self: DuelActorSnapshot, opponents: Due
   view?: SensorView, shadows: readonly EnemyShadowProxy[] = []): BotObservation {
   let visible: VisibleEnemy | null = null;
   let nearest = Infinity;
-  for (const opponent of opponents) {
+  const sx = self.position.x, sy = self.position.y, sz = self.position.z;
+  for (let i = 0; i < opponents.length; i++) {
+    const opponent = opponents[i];
     if (!opponent.alive || opponent.side === self.side) continue;
-    const feet = opponent.feet;
-    const duck = opponent.duckAmount;
-    const samples = [[0, 1.62 - .45 * duck], [-.21, 1.3 - .38 * duck],
-      [.21, 1.3 - .38 * duck], [0, .9 - .35 * duck]];
+    const feet = opponent.feet, duck = opponent.duckAmount;
+    const ox = opponent.position.x, oz = opponent.position.z;
     let firstPoint: Vec | null = null;
     let bodyPoint: Vec | undefined;
-    for (const [sampleIndex, [offsetX, height]] of samples.entries()) {
-      const point = {x: opponent.position.x + offsetX, y: feet + height, z: opponent.position.z};
-      const dx = point.x - self.position.x, dy = point.y - self.position.y, dz = point.z - self.position.z;
+    for (let sampleIndex = 0; sampleIndex < 4; sampleIndex++) {
+      const px = ox + SAMPLE_X[sampleIndex];
+      const py = feet + SAMPLE_Y[sampleIndex] - SAMPLE_DUCK[sampleIndex] * duck;
+      const dx = px - sx, dy = py - sy, dz = oz - sz;
       const distance = Math.hypot(dx, dy, dz);
       if (distance >= nearest || distance < 1e-6) continue;
-      if (!pointInView(self, point, view)) continue;
-      const direction = {x: dx / distance, y: dy / distance, z: dz / distance};
-      if (traceSolid(self.position, direction, arena, distance - .01).distance < distance - .01) continue;
-      if (!firstPoint) firstPoint = point;
-      if (sampleIndex > 0 && !bodyPoint) bodyPoint = point;
+      scratchPoint.x = px; scratchPoint.y = py; scratchPoint.z = oz;
+      if (!pointInView(self, scratchPoint, view)) continue;
+      scratchDir.x = dx / distance; scratchDir.y = dy / distance; scratchDir.z = dz / distance;
+      if (isBlockedBySolid(self.position, scratchDir, arena, distance - .01)) continue;
+      if (!firstPoint) firstPoint = {x: px, y: py, z: oz};
+      if (sampleIndex > 0 && !bodyPoint) bodyPoint = firstPoint.x === px && firstPoint.y === py ? firstPoint : {x: px, y: py, z: oz};
     }
     if (firstPoint) {
-      nearest = Math.hypot(firstPoint.x - self.position.x, firstPoint.z - self.position.z);
+      nearest = Math.hypot(firstPoint.x - sx, firstPoint.z - sz);
       visible = {id: opponent.id, aimPoint: firstPoint, bodyPoint, position: {...opponent.position}};
     }
   }

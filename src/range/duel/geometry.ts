@@ -43,10 +43,46 @@ const intersects = (x: number, z: number, feet: number, height: number, solid: S
   return top !== undefined && feet < top - 1e-8 && feet + height > solid.center.y - solid.size.y / 2 + 1e-8;
 };
 
+function intersectsIndexed(x: number, z: number, feet: number, height: number, arena: Arena, index: RayIndex): boolean {
+  const {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen} = index;
+  const r = 16 * UNIT;
+  const maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
+  if (x + r <= minX || x - r >= maxX || z + r <= minZ || z - r >= maxZ) return false;
+  const c0 = Math.max(0, Math.min(columns - 1, Math.floor((x - r - minX) / RAY_CELL)));
+  const c1 = Math.max(0, Math.min(columns - 1, Math.floor((x + r - minX) / RAY_CELL)));
+  const r0 = Math.max(0, Math.min(rows - 1, Math.floor((z - r - minZ) / RAY_CELL)));
+  const r1 = Math.max(0, Math.min(rows - 1, Math.floor((z + r - minZ) / RAY_CELL)));
+  const stamp = nextStamp(index);
+  const solids = arena.solids;
+  for (let row = r0; row <= r1; row++) {
+    const rowOff = row * columns;
+    for (let col = c0; col <= c1; col++) {
+      const cell = rowOff + col;
+      const from = cellOffsets[cell], to = cellOffsets[cell + 1];
+      for (let p = from; p < to; p++) {
+        const i = cellData[p];
+        if (seen[i] === stamp) continue;
+        seen[i] = stamp;
+        if (!(flags[i] & 8)) continue;
+        const base = i * 6;
+        if (x <= bounds[base] - r + 1e-8 || x >= bounds[base + 3] + r - 1e-8 ||
+          z <= bounds[base + 2] - r + 1e-8 || z >= bounds[base + 5] + r - 1e-8 ||
+          feet >= bounds[base + 4] - 1e-8 || feet + height <= bounds[base + 1] + 1e-8) continue;
+        if (!(flags[i] & 2) || intersects(x, z, feet, height, solids[i])) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function canFitInArena(position: Vec, feet: number, height: number, arena: Arena, state?: EnvironmentState) {
-  return position.x >= arena.minX + 16 * UNIT && position.x <= arena.maxX - 16 * UNIT &&
-    position.z >= arena.minZ + 16 * UNIT && position.z <= arena.maxZ - 16 * UNIT &&
-    !arena.solids.some((solid, index) => intersects(position.x, position.z, feet, height, resolveEnvironmentSolid(solid, index, state)));
+  if (position.x < arena.minX + 16 * UNIT || position.x > arena.maxX - 16 * UNIT ||
+    position.z < arena.minZ + 16 * UNIT || position.z > arena.maxZ - 16 * UNIT) return false;
+  if (!state) {
+    const index = rayIndex(arena);
+    if (index) return !intersectsIndexed(position.x, position.z, feet, height, arena, index);
+  }
+  return !arena.solids.some((solid, index) => intersects(position.x, position.z, feet, height, resolveEnvironmentSolid(solid, index, state)));
 }
 
 export function moveInArena(from: Vec, desired: Vec, feet: number, height: number, arena: Arena, state?: EnvironmentState): Vec {
@@ -54,16 +90,19 @@ export function moveInArena(from: Vec, desired: Vec, feet: number, height: numbe
   const z = Math.max(arena.minZ + 16 * UNIT, Math.min(arena.maxZ - 16 * UNIT, desired.z));
   let nextX = from.x, nextZ = from.z;
   let blockedX = false, blockedZ = false;
+  const index = state ? null : rayIndex(arena);
   const steps = Math.max(1, Math.ceil(Math.hypot(x - from.x, z - from.z) / .2));
   for (let step = 1; step <= steps; step++) {
     const candidateX = from.x + (x - from.x) * step / steps;
     const candidateZ = from.z + (z - from.z) * step / steps;
     if (!blockedX) {
-      blockedX = arena.solids.some((solid, index) => intersects(candidateX, nextZ, feet, height, resolveEnvironmentSolid(solid, index, state)));
+      blockedX = index ? intersectsIndexed(candidateX, nextZ, feet, height, arena, index)
+        : arena.solids.some((solid, i) => intersects(candidateX, nextZ, feet, height, resolveEnvironmentSolid(solid, i, state)));
       if (!blockedX) nextX = candidateX;
     }
     if (!blockedZ) {
-      blockedZ = arena.solids.some((solid, index) => intersects(nextX, candidateZ, feet, height, resolveEnvironmentSolid(solid, index, state)));
+      blockedZ = index ? intersectsIndexed(nextX, candidateZ, feet, height, arena, index)
+        : arena.solids.some((solid, i) => intersects(nextX, candidateZ, feet, height, resolveEnvironmentSolid(solid, i, state)));
       if (!blockedZ) nextZ = candidateZ;
     }
   }
@@ -203,7 +242,7 @@ export function isBlockedBySolid(origin: Vec, direction: Vec, arena: Arena, maxD
   if (!validRay(origin, direction, maxDistance)) return false;
   if (!state) {
     const index = rayIndex(arena);
-    if (index) return blockedIndexed(origin, direction, arena, maxDistance, index);
+    if (index) return blockedIndexed(origin, direction, arena, maxDistance, index, 1);
   }
   for (let i = 0; i < arena.solids.length; i++) {
     const solid = resolveEnvironmentSolid(arena.solids[i], i, state);
@@ -214,6 +253,86 @@ export function isBlockedBySolid(origin: Vec, direction: Vec, arena: Arena, maxD
     if (Number.isFinite(entry) && (!solid.shape || raySolidInterval(origin, direction, solid, maxDistance) !== undefined)) return true;
   }
   return false;
+}
+
+/** Like `isBlockedBySolid`, but also treats `shotBlocking === false` solids (fences, glass, clips) as blocking sight. */
+export function isSightBlocked(origin: Vec, direction: Vec, arena: Arena, maxDistance = Infinity, state?: EnvironmentState): boolean {
+  if (!validRay(origin, direction, maxDistance)) return false;
+  if (!state) {
+    const index = rayIndex(arena);
+    if (index) return blockedIndexed(origin, direction, arena, maxDistance, index, 4);
+  }
+  for (let i = 0; i < arena.solids.length; i++) {
+    const solid = resolveEnvironmentSolid(arena.solids[i], i, state);
+    if (solid.active === false || solid.health === 0) continue;
+    const {center: c, size: s} = solid;
+    const entry = boundsDistance(origin, direction,
+      c.x - s.x / 2, c.y - s.y / 2, c.z - s.z / 2, c.x + s.x / 2, c.y + s.y / 2, c.z + s.z / 2, maxDistance);
+    if (Number.isFinite(entry) && (!solid.shape || raySolidInterval(origin, direction, solid, maxDistance) !== undefined)) return true;
+  }
+  return false;
+}
+
+export type RayIndexSolid = {
+  center: Vec; size: Vec; active?: boolean; health?: number; passable?: boolean;
+  shotBlocking?: boolean; shape?: {kind: 'ramp'; axis: 'x' | 'z'; highSide: -1 | 1}; interaction?: unknown;
+};
+
+/** Visits every shot-blocking solid whose AABB intersects the ray up to `maxDistance` (indexed on large static maps). */
+export function forEachShotRaySolid<T extends RayIndexSolid>(origin: Vec, direction: Vec, solids: readonly T[],
+  maxDistance: number, visitor: (solid: T, surfaceId: number) => void) {
+  if (!validRay(origin, direction, maxDistance)) return;
+  const index = rayIndexForSolids(solids);
+  if (!index) {
+    for (let i = 0; i < solids.length; i++) {
+      const solid = solids[i];
+      if (solid.active === false || solid.health === 0 || solid.shotBlocking === false) continue;
+      visitor(solid, i);
+    }
+    return;
+  }
+  const {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen} = index;
+  const maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
+  const ox = origin.x, oy = origin.y, oz = origin.z;
+  const dx = direction.x, dy = direction.y, dz = direction.z;
+  let start = 0, end = maxDistance;
+  if (Math.abs(dx) < 1e-12) {if (ox < minX || ox > maxX) return;}
+  else {
+    const a = (minX - ox) / dx, b = (maxX - ox) / dx;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
+  }
+  if (Math.abs(dz) < 1e-12) {if (oz < minZ || oz > maxZ) return;}
+  else {
+    const a = (minZ - oz) / dz, b = (maxZ - oz) / dz;
+    const lo = a < b ? a : b, hi = a < b ? b : a;
+    if (lo > start) start = lo; if (hi < end) end = hi;
+  }
+  if (start > end) return;
+  const stamp = nextStamp(index);
+  let column = Math.max(0, Math.min(columns - 1, Math.floor((ox + dx * start - minX) / RAY_CELL)));
+  let row = Math.max(0, Math.min(rows - 1, Math.floor((oz + dz * start - minZ) / RAY_CELL)));
+  const stepX = dx > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
+  let nextX = Math.abs(dx) < 1e-12 ? Infinity : (minX + (column + (stepX > 0 ? 1 : 0)) * RAY_CELL - ox) / dx;
+  let nextZ = Math.abs(dz) < 1e-12 ? Infinity : (minZ + (row + (stepZ > 0 ? 1 : 0)) * RAY_CELL - oz) / dz;
+  const deltaX = Math.abs(dx) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dx);
+  const deltaZ = Math.abs(dz) < 1e-12 ? Infinity : RAY_CELL / Math.abs(dz);
+  let entered = start;
+  while (column >= 0 && column < columns && row >= 0 && row < rows && entered <= maxDistance) {
+    const cell = row * columns + column;
+    const from = cellOffsets[cell], to = cellOffsets[cell + 1];
+    for (let p = from; p < to; p++) {
+      const i = cellData[p];
+      if (seen[i] === stamp) continue;
+      seen[i] = stamp;
+      if (!(flags[i] & 1)) continue;
+      const base = i * 6;
+      const entry = boundsDistanceFast(ox, oy, oz, dx, dy, dz,
+        bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5], maxDistance);
+      if (Number.isFinite(entry)) visitor(solids[i], i);
+    }
+    if (nextX < nextZ) {entered = nextX; nextX += deltaX; column += stepX;} else {entered = nextZ; nextZ += deltaZ; row += stepZ;}
+  }
 }
 
 /** Every solid, for checking the indexed trace against. */
@@ -260,16 +379,19 @@ function boundsDistanceFast(ox: number, oy: number, oz: number, dx: number, dy: 
 // crosses (xz), in order along the ray. Arenas with doors or breakables keep the full scan.
 const RAY_INDEX = 256, RAY_CELL = 2;
 type RayIndex = {
-  minX: number; minZ: number; columns: number; rows: number;
+  count: number; minX: number; minZ: number; columns: number; rows: number;
   cellOffsets: Int32Array; cellData: Int32Array;
   bounds: Float64Array; flags: Uint8Array;
   seen: Int32Array; stamp: number;
 };
-const rayIndexes = new WeakMap<readonly Solid[], RayIndex | null>();
+const rayIndexes = new WeakMap<readonly RayIndexSolid[], RayIndex | null>();
 function rayIndex(arena: Arena): RayIndex | null {
-  const cached = rayIndexes.get(arena.solids);
-  if (cached !== undefined) return cached;
-  const solids = arena.solids, n = solids.length;
+  return rayIndexForSolids(arena.solids);
+}
+function rayIndexForSolids(solids: readonly RayIndexSolid[]): RayIndex | null {
+  const n = solids.length;
+  const cached = rayIndexes.get(solids);
+  if (cached !== undefined && (cached === null ? n <= RAY_INDEX : cached.count === n)) return cached;
   if (n <= RAY_INDEX || solids.some(solid => solid.interaction)) {rayIndexes.set(solids, null); return null;}
   const bounds = new Float64Array(n * 6), flags = new Uint8Array(n);
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -281,7 +403,12 @@ function rayIndex(arena: Arena): RayIndex | null {
     bounds[base] = x0; bounds[base + 1] = y0; bounds[base + 2] = z0;
     bounds[base + 3] = x1; bounds[base + 4] = y1; bounds[base + 5] = z1;
     let flag = 0;
-    if (blocksShots(solid) && Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1) && x0 <= x1 && y0 <= y1 && z0 <= z1) flag |= 1;
+    const valid = Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1) && x0 <= x1 && y0 <= y1 && z0 <= z1;
+    if (valid && solid.active !== false && solid.health !== 0) {
+      flag |= 4; // sight-blocking (includes player clips/glass/fences)
+      if (solid.shotBlocking !== false) flag |= 1;
+      if (!solid.passable) flag |= 8;
+    }
     if (solid.shape) flag |= 2;
     flags[i] = flag;
     if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
@@ -293,7 +420,7 @@ function rayIndex(arena: Arena): RayIndex | null {
   const clampCol = (x: number) => Math.max(0, Math.min(columns - 1, Math.floor((x - minX) / RAY_CELL)));
   const clampRow = (z: number) => Math.max(0, Math.min(rows - 1, Math.floor((z - minZ) / RAY_CELL)));
   for (let i = 0; i < n; i++) {
-    if (!(flags[i] & 1)) continue;
+    if (!(flags[i] & 4)) continue;
     const base = i * 6;
     const r0 = clampRow(bounds[base + 2]), r1 = clampRow(bounds[base + 5]);
     const c0 = clampCol(bounds[base]), c1 = clampCol(bounds[base + 3]);
@@ -304,7 +431,7 @@ function rayIndex(arena: Arena): RayIndex | null {
   const cellData = new Int32Array(cellOffsets[cellCount]);
   const cursor = new Int32Array(cellOffsets.subarray(0, cellCount));
   for (let i = 0; i < n; i++) {
-    if (!(flags[i] & 1)) continue;
+    if (!(flags[i] & 4)) continue;
     const base = i * 6;
     const r0 = clampRow(bounds[base + 2]), r1 = clampRow(bounds[base + 5]);
     const c0 = clampCol(bounds[base]), c1 = clampCol(bounds[base + 3]);
@@ -313,7 +440,7 @@ function rayIndex(arena: Arena): RayIndex | null {
       cellData[cursor[cell]++] = i;
     }
   }
-  const index: RayIndex = {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen: new Int32Array(n), stamp: 0};
+  const index: RayIndex = {count: n, minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen: new Int32Array(n), stamp: 0};
   rayIndexes.set(solids, index);
   return index;
 }
@@ -361,6 +488,7 @@ function traceIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: nu
       const i = cellData[p];
       if (seen[i] === stamp) continue;
       seen[i] = stamp;
+      if (!(flags[i] & 1)) continue;
       const base = i * 6;
       const entry = boundsDistanceFast(ox, oy, oz, dx, dy, dz,
         bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5], nearest);
@@ -386,7 +514,7 @@ function traceIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: nu
   return traceFromInterval(origin, direction, winner, bestIndex, interval);
 }
 
-function blockedIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, index: RayIndex): boolean {
+function blockedIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: number, index: RayIndex, flagMask: number): boolean {
   const {minX, minZ, columns, rows, cellOffsets, cellData, bounds, flags, seen} = index;
   const maxX = minX + columns * RAY_CELL, maxZ = minZ + rows * RAY_CELL;
   const ox = origin.x, oy = origin.y, oz = origin.z;
@@ -421,6 +549,7 @@ function blockedIndexed(origin: Vec, direction: Vec, arena: Arena, maxDistance: 
       const i = cellData[p];
       if (seen[i] === stamp) continue;
       seen[i] = stamp;
+      if (!(flags[i] & flagMask)) continue;
       const base = i * 6;
       const entry = boundsDistanceFast(ox, oy, oz, dx, dy, dz,
         bounds[base], bounds[base + 1], bounds[base + 2], bounds[base + 3], bounds[base + 4], bounds[base + 5], maxDistance);
@@ -464,13 +593,21 @@ export function traceSolidEntries(origin: Vec, direction: Vec, arena: Arena, max
   }).sort((a, b) => a.distance - b.distance || a.surfaceId - b.surfaceId);
 }
 
+const acousticCache = new WeakMap<readonly Solid[], {count: number; boxes: Solid[]}>();
 /** Sound occlusion tests at most 128 boxes. An imported map has thousands, mostly small: give it the largest ones above
  * the floor (walls, containers, crate stacks). */
 export function acousticSolids(arena: Arena): Solid[] {
-  const blocking = arena.solids.filter(blocksMovement);
-  if (blocking.length <= 128) return blocking;
-  return blocking.filter(solid => solid.center.y + solid.size.y / 2 > .05 && blocksShots(solid))
-    .sort((a, b) => b.size.x * b.size.y * b.size.z - a.size.x * a.size.y * a.size.z).slice(0, 128);
+  const solids = arena.solids, n = solids.length;
+  if (n > 128) {
+    const cached = acousticCache.get(solids);
+    if (cached && cached.count === n) return cached.boxes;
+  }
+  const blocking = solids.filter(blocksMovement);
+  const boxes = blocking.length <= 128 ? blocking
+    : blocking.filter(solid => solid.center.y + solid.size.y / 2 > .05 && blocksShots(solid))
+      .sort((a, b) => b.size.x * b.size.y * b.size.z - a.size.x * a.size.y * a.size.z).slice(0, 128);
+  if (n > 128) acousticCache.set(solids, {count: n, boxes});
+  return boxes;
 }
 
 export function materialForSurface(arena: Arena, surfaceId: number): SurfaceMaterial | undefined {

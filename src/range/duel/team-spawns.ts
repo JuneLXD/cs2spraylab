@@ -1,5 +1,5 @@
 import {UNIT, type Vec} from '../actor-physics';
-import {traceSolid, type Arena, type WorkshopSpawn} from './geometry';
+import {isSightBlocked, type Arena, type WorkshopSpawn} from './geometry';
 import {randomStream} from './rng';
 
 const EYE = 64 * UNIT;
@@ -11,12 +11,13 @@ export class TeamSpawner {
   private readonly random: () => number;
   private readonly floor: Record<WorkshopSpawn['team'], WorkshopSpawn[]>;
   /** Fences, glass and player clips let bullets through but still hide a spawn: a spot needs a clear line of sight. */
-  private readonly sight: Arena;
+  private readonly arena: Arena;
+  private readonly dir: Vec = {x: 0, y: 0, z: 0};
 
   constructor(arena: Arena, seed: number) {
     if (!arena.workshop) throw new Error('Team spawns need an imported map');
     this.random = randomStream(seed, 'deathmatch:spawns');
-    this.sight = {...arena, solids: arena.solids.map(solid => solid.shotBlocking === false ? {...solid, shotBlocking: true} : solid)};
+    this.arena = arena;
     const spawns = arena.workshop.spawns;
     const floor = (team: WorkshopSpawn['team']) => {
       const own = spawns.filter(spawn => spawn.team === team), low = own.filter(spawn => spawn.y < .5);
@@ -45,6 +46,8 @@ export class TeamSpawner {
 
   private visible(from: Vec, head: Vec) {
     const dx = head.x - from.x, dy = head.y - from.y, dz = head.z - from.z, distance = Math.hypot(dx, dy, dz);
-    return distance > .01 && !Number.isFinite(traceSolid(from, {x: dx / distance, y: dy / distance, z: dz / distance}, this.sight, distance - .05).distance);
+    if (distance <= .01) return false;
+    this.dir.x = dx / distance; this.dir.y = dy / distance; this.dir.z = dz / distance;
+    return !isSightBlocked(from, this.dir, this.arena, distance - .05);
   }
 }

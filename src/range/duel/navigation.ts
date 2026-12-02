@@ -5,19 +5,27 @@ import {blocksMovement, environmentSolids, type EnvironmentState} from './enviro
 const CELL = .7;
 const RADIUS = .49;
 type RouteTree = {parent: Int32Array; rank: Int32Array};
-const masks = new WeakMap<Arena, {state?: EnvironmentState; solids: readonly Solid[]; nx: number; nz: number;
-  blocked: Uint8Array; trees: Map<string, RouteTree>}>();
+const masks = new WeakMap<readonly Solid[], {state?: EnvironmentState; count: number; minX: number; maxX: number; minZ: number; maxZ: number;
+  nx: number; nz: number; blocked: Uint8Array; trees: Map<string, RouteTree>}>();
 
 // Imported maps have thousands of collision boxes: keep the ground obstacles and a
-// coarse bucket index per arena/environment revision instead of refiltering per probe.
+// coarse bucket index per solids array / environment revision instead of refiltering per probe.
 const BUCKET = 2, MARGIN = .6;
 type Obstacles = {list: readonly Solid[]; nx: number; nz: number; buckets: Solid[][]};
-const obstacleCache = new WeakMap<Arena, {state?: EnvironmentState; solids: readonly Solid[]; obstacles: Obstacles}>();
+const obstacleCache = new WeakMap<readonly Solid[], {state?: EnvironmentState; count: number; minX: number; maxX: number; minZ: number; maxZ: number; obstacles: Obstacles}>();
 function groundObstacles(arena: Arena, state?: EnvironmentState): Obstacles {
-  const cached = obstacleCache.get(arena);
-  if (cached && cached.state === state && cached.solids === arena.solids) return cached.obstacles;
-  const list = environmentSolids(arena, state).filter(solid => blocksMovement(solid) &&
-    solid.center.y + solid.size.y / 2 > 1e-8 && solid.center.y - solid.size.y / 2 < 72 * UNIT);
+  const cached = obstacleCache.get(arena.solids);
+  if (cached && cached.state === state && cached.count === arena.solids.length &&
+    cached.minX === arena.minX && cached.maxX === arena.maxX && cached.minZ === arena.minZ && cached.maxZ === arena.maxZ) {
+    return cached.obstacles;
+  }
+  const resolved = environmentSolids(arena, state);
+  const list: Solid[] = [];
+  const ceiling = 72 * UNIT;
+  for (let i = 0; i < resolved.length; i++) {
+    const solid = resolved[i];
+    if (blocksMovement(solid) && solid.center.y + solid.size.y / 2 > 1e-8 && solid.center.y - solid.size.y / 2 < ceiling) list.push(solid);
+  }
   const nx = Math.max(1, Math.ceil((arena.maxX - arena.minX) / BUCKET)), nz = Math.max(1, Math.ceil((arena.maxZ - arena.minZ) / BUCKET));
   const buckets: Solid[][] = Array.from({length: nx * nz}, () => []);
   const column = (x: number) => Math.max(0, Math.min(nx - 1, Math.floor((x - arena.minX) / BUCKET)));
@@ -28,7 +36,7 @@ function groundObstacles(arena: Arena, state?: EnvironmentState): Obstacles {
     for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) buckets[z * nx + x].push(solid);
   }
   const obstacles = {list, nx, nz, buckets};
-  obstacleCache.set(arena, {state, solids: arena.solids, obstacles});
+  obstacleCache.set(arena.solids, {state, count: arena.solids.length, minX: arena.minX, maxX: arena.maxX, minZ: arena.minZ, maxZ: arena.maxZ, obstacles});
   return obstacles;
 }
 function blocked(x: number, z: number, arena: Arena, obstacles: Obstacles, radius = RADIUS) {
@@ -75,11 +83,14 @@ export function routeTo(start: Vec, goal: Vec, arena: Arena, state?: Environment
   const index = (x: number, z: number) => z * nx + x;
   const coords = (id: number) => ({x: arena.minX + (id % nx + .5) * CELL,
     z: arena.minZ + (Math.floor(id / nx) + .5) * CELL});
-  let mask = masks.get(arena);
-  if (!mask || mask.state !== state || mask.solids !== arena.solids || mask.nx !== nx || mask.nz !== nz) {
+  let mask = masks.get(arena.solids);
+  if (!mask || mask.state !== state || mask.count !== arena.solids.length ||
+    mask.minX !== arena.minX || mask.maxX !== arena.maxX || mask.minZ !== arena.minZ || mask.maxZ !== arena.maxZ ||
+    mask.nx !== nx || mask.nz !== nz) {
     const cells = new Uint8Array(nx * nz), obstacles = groundObstacles(arena, state);
     for (let id = 0; id < cells.length; id++) {const p = coords(id); cells[id] = Number(blocked(p.x, p.z, arena, obstacles));}
-    mask = {state, solids: arena.solids, nx, nz, blocked: cells, trees: new Map()}; masks.set(arena, mask);
+    mask = {state, count: arena.solids.length, minX: arena.minX, maxX: arena.maxX, minZ: arena.minZ, maxZ: arena.maxZ, nx, nz, blocked: cells, trees: new Map()};
+    masks.set(arena.solids, mask);
   }
   const cell = (point: Vec) => ({x: Math.max(0, Math.min(nx - 1, Math.floor((point.x - arena.minX) / CELL))),
     z: Math.max(0, Math.min(nz - 1, Math.floor((point.z - arena.minZ) / CELL)))});

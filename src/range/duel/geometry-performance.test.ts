@@ -1,6 +1,7 @@
 import {describe, expect, it} from 'vitest';
-import {isBlockedBySolid, rayBox, rayBoxInterval, raySolidInterval, traceSolid, testArena, type Solid} from './geometry';
+import {canFitInArena, isBlockedBySolid, isSightBlocked, moveInArena, rayBox, rayBoxInterval, raySolidInterval, traceSolid, testArena, type Solid} from './geometry';
 import {blocksShots} from './environment';
+import {resolveBulletRay} from './penetration';
 import {randomStream} from './rng';
 
 describe('allocation-light cover queries', () => {
@@ -76,6 +77,48 @@ describe('allocation-light cover queries', () => {
         expect(isBlockedBySolid(origin, direction, arena, limit), `count=${count} ray=${r}`)
           .toBe(Number.isFinite(traceSolid(origin, direction, arena, limit).distance));
       }
+      const allOpaque = {...arena, solids: arena.solids.map(solid => solid.shotBlocking === false ? {...solid, shotBlocking: true} : solid)};
+      for (let r = 0; r < 200; r++) {
+        const origin = {x: (random() - .5) * 44, y: random() * 4, z: (random() - .5) * 44};
+        const direction = {x: random() - .5, y: random() - .5, z: random() - .5};
+        const limit = r % 2 ? random() * 30 : Infinity;
+        expect(isSightBlocked(origin, direction, arena, limit), `sight count=${count} ray=${r}`)
+          .toBe(Number.isFinite(traceSolid(origin, direction, allOpaque, limit).distance));
+      }
+    }
+  });
+
+  it('indexed canFitInArena, moveInArena and resolveBulletRay match full scans on large arenas', () => {
+    const random = randomStream(1337, 'large-arena-parity');
+    const arena = {...testArena(), minX: -25, maxX: 25, minZ: -25, maxZ: 25};
+    for (let i = 0; i < 600; i++) arena.solids.push({
+      center: {x: (random() - .5) * 44, y: random() * 3, z: (random() - .5) * 44},
+      size: {x: .3 + random() * 2.5, y: .3 + random() * 2.5, z: .3 + random() * 2.5},
+      active: i % 13 !== 0,
+      passable: i % 17 === 0,
+      shotBlocking: i % 19 !== 0,
+      material: i % 3 === 0 ? 'wood' : i % 3 === 1 ? 'metal' : 'concrete',
+      shape: i % 23 === 0 ? {kind: 'ramp', axis: i % 2 ? 'x' : 'z', highSide: i % 3 ? 1 : -1} : undefined,
+    });
+    const unindexedState = {revision: 0, pieces: {}};
+    for (let i = 0; i < 200; i++) {
+      const from = {x: (random() - .5) * 46, y: 1.6, z: (random() - .5) * 46};
+      const to = {x: from.x + (random() - .5) * 2, y: 1.6, z: from.z + (random() - .5) * 2};
+      const feet = random() * 2, height = i % 2 ? 1.8288 : 1.3716;
+      expect(canFitInArena(from, feet, height, arena)).toBe(canFitInArena(from, feet, height, arena, unindexedState));
+      expect(moveInArena(from, to, feet, height, arena)).toEqual(moveInArena(from, to, feet, height, arena, unindexedState));
+    }
+    const unindexedSolids = [...arena.solids, {center: {x: 999, y: 999, z: 999}, size: {x: 1, y: 1, z: 1},
+      interaction: {kind: 'breakable' as const, debris: 'wood' as const}}];
+    for (let i = 0; i < 100; i++) {
+      const origin = {x: (random() - .5) * 44, y: random() * 3, z: (random() - .5) * 44};
+      const direction = {x: random() - .5, y: (random() - .5) * .3, z: random() - .5};
+      const indexed = resolveBulletRay({origin, direction, range: 60, equipment: 'ak47', arena, actors: []});
+      const baseline = resolveBulletRay({origin, direction, range: 60, equipment: 'ak47', arena: {solids: unindexedSolids}, actors: []});
+      expect(indexed.distance).toBeCloseTo(baseline.distance, 10);
+      expect(indexed.residualDamage).toBeCloseTo(baseline.residualDamage, 10);
+      expect(indexed.stopped).toBe(baseline.stopped);
+      expect(indexed.surfaces.map(s => s.surfaceId)).toEqual(baseline.surfaces.map(s => s.surfaceId));
     }
   });
 });

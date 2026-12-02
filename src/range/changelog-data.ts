@@ -535,6 +535,11 @@ export const latestChanges = {
       'Range and Duel use the individual mouse movements a browser supplies in a single update. A quick change of direction keeps its timing and your directional sensitivity.',
       'In Duel, reversing at the upper or lower look limit now moves the view on the first count, even before the next simulation tick.',
     ]},
+    {id: 'map-frustum-and-shot-grid', title: 'Faster imported maps, gunshots and round restarts', items: [
+      'Large imported map meshes split into spatial chunks sharing the same GPU buffers so off-screen geometry is culled, cutting submitted triangles by 42% on Ancient Blitz and 19% on aim_redline.',
+      'Bullet penetration and movement collision on imported maps now use the spatial ray grid instead of scanning all 7k–186k map boxes per shot, keeping penetration and movement outputs identical.',
+      'Round restarts reuse cached map indices and bot rigs in place, spawn immunity shares cached translucent materials, and combat effect shaders pre-warm on load.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

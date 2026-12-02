@@ -1,6 +1,6 @@
 import {UNIT, type Vec} from '../actor-physics';
 import {equipmentStats, type Equipment} from '../equipment';
-import {pointOnRay, traceActor} from './geometry';
+import {forEachShotRaySolid, pointOnRay, traceActor} from './geometry';
 import type {Hitgroup} from './types';
 import nativeSurfaces from './native-surface-fixture.json';
 import {traceHitboxes, type HitCapsule} from './hitboxes';
@@ -177,8 +177,7 @@ export function resolveBulletRay(request: BulletRayRequest): BulletRayResult {
   type ActorCrossing = {kind: 'actor'; actor: PenetrationActor; entry: number; exit: number; group: Hitgroup};
   type Crossing = SolidCrossing | ActorCrossing;
   const crossings: Crossing[] = [];
-  arena.solids.forEach((solid, surfaceId) => {
-    if (solid.active === false || solid.health === 0 || solid.shotBlocking === false) return;
+  forEachShotRaySolid(origin, direction, arena.solids, range, (solid, surfaceId) => {
     const interval = raySolidInterval(origin, direction, solid);
     if (interval && interval.entry <= range) crossings.push({...interval, kind: 'surface', solid, surfaceId});
   });

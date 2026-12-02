@@ -1,5 +1,6 @@
 import {KillFeedBuffer, type KillEntry} from './kill-feed';
 import {applyMapPresentation} from './map-presentation';
+import {chunkStaticMapMeshes} from './map-chunking';
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {MeshoptDecoder} from 'three/examples/jsm/libs/meshopt_decoder.module.js';
@@ -286,6 +287,7 @@ export class DuelEngine {
     this.bindInput();
     this.observer = new ResizeObserver(() => this.resize()); this.observer.observe(host);
     this.resize();
+    void this.renderer.compileAsync?.(this.effects, this.camera, this.scene).catch(() => {});
     void this.loadTarget(); void this.loadViewModel(loadoutWeapon(settings));
     this.report();
     this.frame = requestAnimationFrame(time => this.tick(time));
@@ -340,6 +342,7 @@ export class DuelEngine {
       try {await applyMapPresentation(scene, map.name, this.renderer.capabilities.getMaxAnisotropy());}
       catch (error) {disposeResources([scene]); throw error;}
       if (this.disposed) {disposeResources([scene]); return;}
+      chunkStaticMapMeshes(scene);
       scene.traverse(object => {object.matrixAutoUpdate = false; object.updateMatrix();});
       scene.updateMatrixWorld(true);
       this.scene.add(scene); this.workshopModel = scene;
@@ -517,6 +520,7 @@ export class DuelEngine {
       this.agentInstance = instance;
       this.targetScene = scene; this.targetClips = animations;
       this.rebuildActors();
+      void this.renderer.compileAsync?.(this.actors, this.camera, this.scene).catch(() => {});
       if (oldInstance) oldInstance.dispose(); else if (oldScene) disposeResources([oldScene]);
       this.loadWorldWeapons();
       try {
@@ -592,6 +596,49 @@ export class DuelEngine {
     if (this.targetScene) this.buildActor(actor);
   }
 
+  private resetActorsForRound() {
+    if (!this.targetScene) {this.rebuildActors(); return;}
+    const nextActors = this.sim.snapshot().slice(1);
+    const keepIds = new Set<number>();
+    for (const actor of nextActors) keepIds.add(actor.id);
+    for (const id of [...this.models.keys()]) {
+      if (keepIds.has(id)) continue;
+      this.animators.get(id)?.dispose(); this.animators.delete(id);
+      const existing = this.models.get(id);
+      if (existing) {disposeSkeletons(existing); this.actors.remove(existing);}
+      this.models.delete(id); this.heldWeapons.delete(id); this.botMuzzles.delete(id);
+      this.hitboxPoses.delete(id); this.actorEquipment.delete(id); this.deathWorldReady.delete(id);
+      this.deaths.delete(id); this.animationTimes.delete(id); this.generations.delete(id);
+    }
+    for (const actor of nextActors) {
+      if (this.models.has(actor.id)) this.respawnActor(actor);
+      else this.buildActor(actor);
+    }
+  }
+
+  private attachLoadedWorldWeapon(weapon: Equipment) {
+    if (!this.targetScene) return;
+    for (const actor of this.sim.snapshot().slice(1)) {
+      if (actor.equipment !== weapon) continue;
+      const root = this.models.get(actor.id);
+      const model = root?.children[0];
+      if (!root || !model) continue;
+      const existingHeld = this.heldWeapons.get(actor.id);
+      if (existingHeld && existingHeld.name === `held_${weapon}`) continue;
+      const wasImmune = !!root.userData.spraylabImmune;
+      if (wasImmune) applyImmunityAlpha(root, false);
+      if (existingHeld && existingHeld.parent?.name === 'wpn') existingHeld.removeFromParent();
+      const held = this.attachWorldWeapon(model, weapon);
+      if (held) {
+        held.visible = actor.alive;
+        this.heldWeapons.set(actor.id, held);
+        const muzzle = muzzleAnchor(held);
+        if (muzzle) this.botMuzzles.set(actor.id, muzzle);
+      }
+      if (wasImmune) applyImmunityAlpha(root, true);
+    }
+  }
+
   private loadWorldWeapons() {
     for (const weapon of new Set(this.sim.snapshot().slice(1).map(actor => actor.equipment))) {
       this.loadGesturePack(weapon);
@@ -602,7 +649,7 @@ export class DuelEngine {
       void new GLTFLoader().loadAsync(`/models/${weapon}.glb`).then(({scene}) => {
         if (this.disposed) {disposeResources([scene]); return;}
         this.worldWeapons.set(weapon, scene);
-        this.rebuildActors();
+        this.attachLoadedWorldWeapon(weapon);
         this.trimWorldWeapons();
       }).catch(() => {
         if (!this.disposed) this.onError(`The ${weapon} world model is unavailable. Run npm run assets:build, then reload.`);
@@ -880,7 +927,7 @@ export class DuelEngine {
     this.damageFeedback.clear(); this.wasReloading = false;
     this.roundFlow.reset(); this.deaths.clear(); this.playerGeneration = 1;
     this.caption = ''; this.captionUntil = 0; this.kick = 0; this.killFeed.clear();
-    this.audio.stopVoices();this.clearEffects(); this.rebuildCovers(); this.rebuildActors(); this.report();
+    this.audio.stopVoices();this.clearEffects(); this.rebuildCovers(); this.resetActorsForRound(); this.report();
     this.loadWorldWeapons();
     if (continuous) {this.sim.start(); this.beginProgression(); this.updateMovement(); this.report();}
   }

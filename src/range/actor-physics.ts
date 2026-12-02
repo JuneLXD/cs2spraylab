@@ -62,7 +62,7 @@ export type ActorKinematics = {
   ladderDetached?: boolean;
 };
 export type ActorEnvironment = TerrainWorld & {actors?: readonly ContactActor[]; selfId?: ContactId;
-  time?: number; pitch?: number; jumpRules?: JumpRules};
+  time?: number; pitch?: number; jumpRules?: JumpRules; hasVolumes?: boolean};
 export type ResolveMove = (from: Vec, desired: Vec, feet: number, height: number) => Vec;
 export type CanOccupy = (position: Vec, feet: number, height: number) => boolean;
 export type ResolveVertical = (position: Vec, from: number, to: number, height: number) =>
@@ -178,8 +178,8 @@ export function advanceActor(
     }
   }
   const bodies = environment?.actors ?? [];
-  const world = environment ? {...environment,
-    solids: [...environment.solids, ...actorContactSolids(bodies, environment.selfId)]} : undefined;
+  const actorSolids = environment && bodies.length ? actorContactSolids(bodies, environment.selfId) : [];
+  const world = environment ? (actorSolids.length ? {...environment, solids: [...environment.solids, ...actorSolids]} : environment) : undefined;
   if (world) {
     const displacement = supportDisplacement(actor, bodies);
     if (Math.hypot(displacement.x, displacement.y, displacement.z) > CONTACT_EPSILON) {
@@ -282,8 +282,9 @@ export function advanceActor(
         riders.get(solid.traversal.actorId) ?? solid : solid);
     }
   }
-  const water = world ? waterLevel(actor.position, feet, hullHeight, world.solids) : 0;
-  const ladder = world && ladderAt(actor.position, feet, hullHeight, world.solids);
+  const checkVolumes = !!world && environment?.hasVolumes !== false;
+  const water = checkVolumes ? waterLevel(actor.position, feet, hullHeight, world.solids) : 0;
+  const ladder = checkVolumes ? ladderAt(actor.position, feet, hullHeight, world.solids) : undefined;
   let ladderDetached = ladder ? actor.ladderDetached ?? false : false;
   let specialVelocity: Vec | undefined;
   if (ladder?.traversal?.kind === 'ladder' && !ladderDetached) {

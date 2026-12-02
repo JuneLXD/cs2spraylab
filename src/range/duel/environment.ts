@@ -28,7 +28,24 @@ export const environmentPieceId = (solid: Solid, index: number) => solid.id ?? `
 export const surfaceMaterial = (solid: Solid): SurfaceMaterial => solid.material ??
   (solid.kind === 'crate' ? 'wood' : solid.kind === 'cargo' ? 'metal' : 'concrete');
 
+const EMPTY_PIECES: Readonly<Record<string, EnvironmentPieceState>> = Object.freeze({});
+const STATIC_WORKSHOP_STATE: EnvironmentState = Object.freeze({revision: 0, pieces: EMPTY_PIECES});
+const staticWorkshopSolids = new WeakMap<readonly Solid[], boolean>();
+function isStaticWorkshop(arena: Arena): boolean {
+  if (!arena.workshop) return false;
+  const cached = staticWorkshopSolids.get(arena.solids);
+  if (cached !== undefined) return cached;
+  let ok = true;
+  for (let i = 0; i < arena.solids.length; i++) {
+    const s = arena.solids[i];
+    if (s.interaction || s.health !== undefined || s.active === false) {ok = false; break;}
+  }
+  staticWorkshopSolids.set(arena.solids, ok);
+  return ok;
+}
+
 export function createEnvironmentState(arena: Arena): EnvironmentState {
+  if (isStaticWorkshop(arena)) return STATIC_WORKSHOP_STATE;
   const pieces: Record<string, EnvironmentPieceState> = {};
   arena.solids.forEach((solid, index) => {
     const id = environmentPieceId(solid, index);
@@ -59,6 +76,9 @@ export function resolveEnvironmentSolid(solid: Solid, index: number, state?: Env
 export const blocksMovement = (solid: Solid) => solid.active !== false && solid.health !== 0 && !solid.passable;
 export const blocksShots = (solid: Solid) => solid.active !== false && solid.health !== 0 && solid.shotBlocking !== false;
 export function environmentSolids(arena: Arena, state?: EnvironmentState): Solid[] {
+  // Static workshop maps have no interactive/destructible pieces: keep the exact solids array reference so
+  // spatial ray, terrain, acoustic and radar WeakMap caches survive across round restarts.
+  if (state?.pieces === EMPTY_PIECES && isStaticWorkshop(arena)) return arena.solids;
   return arena.solids.map((solid, index) => resolveEnvironmentSolid(solid, index, state));
 }
 

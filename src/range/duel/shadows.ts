@@ -1,6 +1,9 @@
 import {DEG, type Vec} from '../actor-physics';
-import {traceSolid, type Arena} from './geometry';
+import {isBlockedBySolid, type Arena} from './geometry';
 import type {DuelActorSnapshot} from './types';
+
+const DEFAULT_SHADOW_VIEW: SensorView = {aspect: 16 / 9, verticalFov: 75 * DEG};
+const scratchShadowDir: Vec = {x: 0, y: 0, z: 0};
 
 // World-space samples of the rendered shadow surface, not its caster's pose.
 export type EnemyShadowProxy = {
@@ -29,17 +32,22 @@ export function pointInView(self: DuelActorSnapshot, point: Vec, view?: SensorVi
 export function observeShadows(time: number, self: DuelActorSnapshot, proxies: readonly EnemyShadowProxy[],
   arena: Arena, view?: SensorView): ShadowCue[] {
   const cues: ShadowCue[] = [];
-  for (const proxy of proxies.slice(0, 24)) {
+  const activeView = view ?? DEFAULT_SHADOW_VIEW;
+  const maxProxies = Math.min(proxies.length, 24);
+  const sx = self.position.x, sy = self.position.y, sz = self.position.z;
+  for (let i = 0; i < maxProxies; i++) {
+    const proxy = proxies[i];
     if (proxy.side === self.side || !Number.isFinite(proxy.contrast) || proxy.contrast < .18) continue;
-    for (const point of proxy.samples.slice(0, 12)) {
-      if (![point.x, point.y, point.z].every(Number.isFinite)) continue;
-      const dx = point.x - self.position.x, dy = point.y - self.position.y, dz = point.z - self.position.z;
+    const maxSamples = Math.min(proxy.samples.length, 12);
+    for (let j = 0; j < maxSamples; j++) {
+      const point = proxy.samples[j];
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) continue;
+      const dx = point.x - sx, dy = point.y - sy, dz = point.z - sz;
       const length = Math.hypot(dx, dy, dz);
-      if (length < .1 || length > 35 || !pointInView(self, point,
-        view ?? {aspect: 16 / 9, verticalFov: 75 * DEG})) continue;
-      if (Number.isFinite(traceSolid(self.position, {x: dx / length, y: dy / length, z: dz / length},
-        arena, length - .02).distance)) continue;
-      cues.push({id: proxy.id, point: {...point}, observedAt: time, uncertainty: 1 + length * .035});
+      if (length < .1 || length > 35 || !pointInView(self, point, activeView)) continue;
+      scratchShadowDir.x = dx / length; scratchShadowDir.y = dy / length; scratchShadowDir.z = dz / length;
+      if (isBlockedBySolid(self.position, scratchShadowDir, arena, length - .02)) continue;
+      cues.push({id: proxy.id, point: {x: point.x, y: point.y, z: point.z}, observedAt: time, uncertainty: 1 + length * .035});
       break;
     }
   }

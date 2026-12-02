@@ -19,12 +19,17 @@ describe('continuous shared hull collision', () => {
   });
   it('rejects distant candidates before allocating convex hull planes', () => {
     const wall = block(1, 3), far = Array.from({length: 30}, (_, i) => block(20 + i, 3));
+    const ramp: TerrainSolid = {...block(1, 1), traversal: {kind: 'ramp', axis: 'x', rise: 1, direction: 1}};
     const planes = vi.spyOn(terrain, 'hullPlanes');
     try {
       const trace = sweepHull({x: 0, y: 0, z: 0}, {x: 2, y: 0, z: 0}, R.standingHeight, [...far, wall]);
-      expect(trace.contact?.solid).toBe(wall); expect(planes).toHaveBeenCalledTimes(1);
-      planes.mockClear();
+      expect(trace.contact?.solid).toBe(wall); expect(planes).toHaveBeenCalledTimes(0);
       expect(fitsHull({x: 1, y: 0, z: 0}, 0, R.standingHeight, [...far, wall])).toBe(false);
+      expect(planes).toHaveBeenCalledTimes(0);
+      const rampTrace = sweepHull({x: 0, y: 0, z: 0}, {x: 2, y: 0, z: 0}, R.standingHeight, [...far, ramp]);
+      expect(rampTrace.contact?.solid).toBe(ramp); expect(planes).toHaveBeenCalledTimes(1);
+      planes.mockClear();
+      expect(fitsHull({x: 1, y: 0, z: 0}, 0, R.standingHeight, [...far, ramp])).toBe(false);
       expect(planes).toHaveBeenCalledTimes(1);
     } finally { planes.mockRestore(); }
   });

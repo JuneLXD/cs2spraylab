@@ -23,36 +23,64 @@ export const workshopMaps = {
 export type WorkshopMapId = keyof typeof workshopMaps;
 
 /** Remove the intersection as at most six disjoint boxes, retaining every part outside the refined volume. */
-function subtractRegion(solid: Solid, min: number[], max: number[], regionId: string): Solid[] {
-  const axes = ['x', 'y', 'z'] as const;
-  const lo = axes.map(axis => solid.center[axis] - solid.size[axis] / 2);
-  const hi = axes.map(axis => solid.center[axis] + solid.size[axis] / 2);
-  const cutLo = lo.map((n, i) => Math.max(n, min[i])), cutHi = hi.map((n, i) => Math.min(n, max[i]));
-  if (cutLo.some((n, i) => n >= cutHi[i] - 1e-10)) return [solid];
-  const result: Solid[] = [];
-  const piece = (a: number[], b: number[]) => result.push({...solid, id: `${solid.id}:${regionId}:${result.length}`,
-    center: {x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2, z: (a[2] + b[2]) / 2},
-    size: {x: b[0] - a[0], y: b[1] - a[1], z: b[2] - a[2]}});
-  for (let axis = 0; axis < 3; axis++) {
-    if (lo[axis] < cutLo[axis] - 1e-10) {const end = [...hi]; end[axis] = cutLo[axis]; piece(lo, end);}
-    if (hi[axis] > cutHi[axis] + 1e-10) {const start = [...lo]; start[axis] = cutHi[axis]; piece(start, hi);}
-    lo[axis] = cutLo[axis]; hi[axis] = cutHi[axis];
-  }
-  return result;
+function subtractRegion(solid: Solid, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number,
+  regionId: string, out: Solid[]) {
+  const cx = solid.center.x, cy = solid.center.y, cz = solid.center.z;
+  const hx = solid.size.x * .5, hy = solid.size.y * .5, hz = solid.size.z * .5;
+  let loX = cx - hx, loY = cy - hy, loZ = cz - hz;
+  let hiX = cx + hx, hiY = cy + hy, hiZ = cz + hz;
+  const cutLoX = loX > minX ? loX : minX, cutHiX = hiX < maxX ? hiX : maxX;
+  if (cutLoX >= cutHiX - 1e-10) {out.push(solid); return;}
+  const cutLoY = loY > minY ? loY : minY, cutHiY = hiY < maxY ? hiY : maxY;
+  if (cutLoY >= cutHiY - 1e-10) {out.push(solid); return;}
+  const cutLoZ = loZ > minZ ? loZ : minZ, cutHiZ = hiZ < maxZ ? hiZ : maxZ;
+  if (cutLoZ >= cutHiZ - 1e-10) {out.push(solid); return;}
+  let count = 0;
+  const piece = (ax: number, ay: number, az: number, bx: number, by: number, bz: number) => out.push({
+    ...solid, id: `${solid.id}:${regionId}:${count++}`,
+    center: {x: (ax + bx) * .5, y: (ay + by) * .5, z: (az + bz) * .5},
+    size: {x: bx - ax, y: by - ay, z: bz - az},
+  });
+  if (loX < cutLoX - 1e-10) piece(loX, loY, loZ, cutLoX, hiY, hiZ);
+  if (hiX > cutHiX + 1e-10) piece(cutHiX, loY, loZ, hiX, hiY, hiZ);
+  loX = cutLoX; hiX = cutHiX;
+  if (loY < cutLoY - 1e-10) piece(loX, loY, loZ, hiX, cutLoY, hiZ);
+  if (hiY > cutHiY + 1e-10) piece(loX, cutHiY, loZ, hiX, hiY, hiZ);
+  loY = cutLoY; hiY = cutHiY;
+  if (loZ < cutLoZ - 1e-10) piece(loX, loY, loZ, hiX, hiY, cutLoZ);
+  if (hiZ > cutHiZ + 1e-10) piece(loX, loY, cutHiZ, hiX, hiY, hiZ);
 }
 
 export function workshopArena(id: WorkshopMapId, data: WorkshopData): Arena {
   const {voxel, origin: [ox, oy, oz]} = data;
-  const boxes = (values: CollisionBox[], voxel: number, [ox, oy, oz]: number[], prefix: string): Solid[] => values.map(([x1, y1, z1, x2, y2, z2, material], index) => ({
-    id: `${prefix}-${index}`, material: material < 0 ? 'concrete' : data.materials[material],
-    center: {x: ox + (x1 + x2) / 2 * voxel, y: oy + (y1 + y2) / 2 * voxel, z: oz + (z1 + z2) / 2 * voxel},
-    size: {x: (x2 - x1) * voxel, y: (y2 - y1) * voxel, z: (z2 - z1) * voxel},
-    ...(material < 0 ? {shotBlocking: false} : {})}));
+  const boxes = (values: CollisionBox[], voxel: number, [ox, oy, oz]: number[], prefix: string): Solid[] => {
+    const out: Solid[] = new Array(values.length);
+    const mats = data.materials;
+    for (let index = 0; index < values.length; index++) {
+      const b = values[index];
+      const x1 = b[0], y1 = b[1], z1 = b[2], x2 = b[3], y2 = b[4], z2 = b[5], material = b[6];
+      const solid: Solid = {
+        id: `${prefix}-${index}`,
+        material: material < 0 ? 'concrete' : mats[material],
+        center: {x: ox + (x1 + x2) * .5 * voxel, y: oy + (y1 + y2) * .5 * voxel, z: oz + (z1 + z2) * .5 * voxel},
+        size: {x: (x2 - x1) * voxel, y: (y2 - y1) * voxel, z: (z2 - z1) * voxel},
+      };
+      if (material < 0) solid.shotBlocking = false;
+      out[index] = solid;
+    }
+    return out;
+  };
   let solids = boxes(data.boxes, voxel, [ox, oy, oz], id);
   for (const region of data.detailRegions ?? []) {
-    const max = region.origin.map((n, i) => n + region.dimensions[i] * region.voxel);
-    solids = solids.flatMap(solid => subtractRegion(solid, region.origin, max, region.id));
-    solids = solids.concat(boxes(region.boxes, region.voxel, region.origin, `${id}-${region.id}`));
+    const rMinX = region.origin[0], rMinY = region.origin[1], rMinZ = region.origin[2];
+    const rMaxX = rMinX + region.dimensions[0] * region.voxel;
+    const rMaxY = rMinY + region.dimensions[1] * region.voxel;
+    const rMaxZ = rMinZ + region.dimensions[2] * region.voxel;
+    const next: Solid[] = [];
+    for (let i = 0; i < solids.length; i++) subtractRegion(solids[i], rMinX, rMinY, rMinZ, rMaxX, rMaxY, rMaxZ, region.id, next);
+    const refined = boxes(region.boxes, region.voxel, region.origin, `${id}-${region.id}`);
+    for (let i = 0; i < refined.length; i++) next.push(refined[i]);
+    solids = next;
   }
   return {...data.bounds, solids, design: id,
     workshop: {name: id, credits: workshopMaps[id].credits, model: workshopMaps[id].model, aimBotz: workshopMaps[id].aimBotz,

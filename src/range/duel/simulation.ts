@@ -541,6 +541,15 @@ export class DuelSimulation {
       // A generated bot steering command is a new segment on every AI update.
       // Human/controlled input persists across the intervening weapon updates.
       const move = actor.id === 0 || this.controlledBots.has(actor.id) ? advanceActorCommand : advanceActor;
+      let nearbyActors: (CombatActor & {previous?: DuelActorSnapshot})[] | undefined;
+      for (let j = 0; j < this.actors.length; j++) {
+        const other = this.actors[j];
+        if (!other.alive || other.id === actor.id || this.passesThrough(actor, other)) continue;
+        if (other.id === actor.supportId ||
+          (Math.abs(other.position.x - actor.position.x) < 4 && Math.abs(other.position.z - actor.position.z) < 4)) {
+          (nearbyActors ??= []).push({...other, previous: this.previous[other.id]});
+        }
+      }
       const next = move(actor, {...command, scopedSlow: actor.weapon.actions.scopedSlowMovement}, actor.weapon.actions.stats.speed * UNIT, dt,
         (from, desired, feet, height) => {
           const staticPosition = moveInArena(from, desired, feet, height, this.arena);
@@ -552,9 +561,8 @@ export class DuelSimulation {
           const zOnly = {...staticPosition, x: from.x};
           return clear(zOnly) ? zOnly : from;
         }, (position, feet, height) => canFitInArena(position, feet, height, this.arena),
-        (position, from, to, height) => verticalContact(position, from, to, height, this.arena.solids),
-        arenaMovementEnvironment(this.arena,this.actors.filter(other=>!this.passesThrough(actor,other))
-          .map(other=>({...other,previous:this.previous[other.id]})),actor.id,this.time-dt,actor.pitch,actor.position));
+        (position, from, to, height) => verticalContact(position, from, to, height, arenaTerrainNear(this.arena, position)),
+        arenaMovementEnvironment(this.arena, nearbyActors ?? [], actor.id, this.time - dt, actor.pitch, actor.position));
       const landed=next.grounded&&!(actor.grounded??actor.feet===0);
       if (next.landedAt !== undefined && next.landedAt !== actor.landedAt && next.landingVelocity !== undefined &&
         !next.waterLevel && next.supportId === undefined) {

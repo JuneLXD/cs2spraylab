@@ -11,18 +11,28 @@ import type {Vec} from '../actor-physics';
  * under the whole grid and only catches a fall through a gap. */
 export const arenaFloor=(arena:Arena)=>arena.workshop?.floor??0;
 
-const terrainCache=new WeakMap<Arena,{source:Arena['solids'];volumes:Arena['traversalVolumes'];solids:TerrainSolid[]}>();
+const terrainCache=new WeakMap<Arena['solids'],{volumes:Arena['traversalVolumes'];solids:TerrainSolid[];hasVolumes:boolean}>();
 
 export function arenaTerrain(arena:Arena):TerrainSolid[] {
-  const cached=terrainCache.get(arena);
-  if(cached?.source===arena.solids&&cached.volumes===arena.traversalVolumes)return cached.solids;
-  const solids:TerrainSolid[]=arena.solids.filter(blocksMovement).map(solid=>({center:solid.center,size:solid.size,id:solid.id,
-    traversal:solid.shape?{kind:'ramp',axis:solid.shape.axis,rise:solid.size.y,direction:solid.shape.highSide}:undefined}));
+  const cached=terrainCache.get(arena.solids);
+  if(cached&&cached.volumes===arena.traversalVolumes)return cached.solids;
+  const solids:TerrainSolid[]=[];
+  for(let i=0;i<arena.solids.length;i++) {
+    const solid=arena.solids[i];
+    if(!blocksMovement(solid))continue;
+    solids.push({center:solid.center,size:solid.size,id:solid.id,
+      traversal:solid.shape?{kind:'ramp',axis:solid.shape.axis,rise:solid.size.y,direction:solid.shape.highSide}:undefined});
+  }
+  const hasVolumes=!!arena.traversalVolumes?.length;
   for(const volume of arena.traversalVolumes??[]) solids.push({id:volume.id,center:volume.center,size:volume.size,
     traversal:volume.kind==='water'?{kind:'water',surfaceY:volume.water?.surfaceY}:{kind:'ladder',normal:{x:volume.ladder?.axis==='x'?(volume.ladder.facing??1):0,
       y:0,z:volume.ladder?.axis==='z'?(volume.ladder.facing??1):0}}});
-  terrainCache.set(arena,{source:arena.solids,volumes:arena.traversalVolumes,solids});
+  terrainCache.set(arena.solids,{volumes:arena.traversalVolumes,solids,hasVolumes});
   return solids;
+}
+
+export function arenaHasTraversalVolumes(arena:Arena):boolean {
+  return !!arena.traversalVolumes?.length;
 }
 
 // Imported maps have thousands of boxes, and every movement check walks all of them. One tick of movement only reaches
@@ -62,6 +72,7 @@ export function arenaTerrainNear(arena:Arena,near:Vec,reach=TERRAIN_REACH):reado
 /** `near`: where the actor is, so a large arena only hands over the terrain within reach of it. */
 export function arenaMovementEnvironment(arena:Arena,actors:readonly ContactActor[],selfId:number,time:number,pitch:number,near?:Vec):ActorEnvironment {
   return {solids:near?arenaTerrainNear(arena,near):arenaTerrain(arena),bounds:arena,floor:arenaFloor(arena),actors,selfId,time,pitch,
+    hasVolumes:!!arena.traversalVolumes?.length,
     jumpRules:{bhopWindow:1/128,spamTime:1/64,autoBhop:false,enableBunnyhopping:false}};
 }
 
