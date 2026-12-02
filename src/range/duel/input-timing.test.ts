@@ -65,6 +65,24 @@ describe('event-time input and local presentation', () => {
     expect(sim.tick).toBe(1); expect(sim.time).toBeCloseTo(STEP, 12);
   });
 
+  it.each([-1, 1])('takes the first reversed count at the %s pitch limit before a tick or shot', sign => {
+    const sim = combat(), degree = Math.PI / 180;
+    sim.actors[0].pitch = sign * 88 * degree;
+    sim.advance(.002);
+    const pending = sim.actors[0].command;
+    expect(sim.lookPlayer(.1, sign * 5 * degree) / degree).toBeCloseTo(sign);
+    expect(sim.lookPlayer(.2, -sign * .5 * degree) / degree).toBeCloseTo(-sign * .5);
+    expect(sim.actors[0].command).toBe(pending);
+    const angle = sign * 88.5;
+    expect(sim.renderSnapshot()[0].pitch / degree).toBeCloseTo(angle);
+    input(sim, {firePressed: true});
+    const shot = sim.drainEvents().find(event => event.kind === 'fire');
+    expect(shot).toMatchObject({tick: 0, at: .002});
+    expect(Math.asin(shot!.direction.y) / degree).toBeCloseTo(angle, 9);
+    sim.lookPlayer(0, -sign * degree);
+    expect(sim.renderSnapshot()[0].pitch / degree).toBeCloseTo(angle - sign);
+  });
+
   it.each([60, 144, 240, 360, 500])('replays the same input consistently with %s Hz render reads', hz => {
     const run = (refresh: number) => {
       const sim = combat(), clock = new InputClock(); clock.reset(1000);

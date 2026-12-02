@@ -48,6 +48,21 @@ for (const mode of ['duel', 'guided'] as const) {
       const {audio} = (window as any).timingEngine;
       return audio.context?.state === 'running' && audio.buffers.has('ak47');
     });
+    const reversedPitch = await page.evaluate(mode => {
+      const e = (window as any).timingEngine;
+      const actor = mode === 'duel' ? e.sim.actors[0] : e.sim;
+      const prior = actor.pitch, degree = Math.PI / 180;
+      actor.pitch = 88 * degree;
+      const packet = (movementY: number) => new PointerEvent('pointermove', {pointerType: 'mouse', movementY});
+      const first = packet(-100), last = packet(50), combined = packet(-50);
+      Object.defineProperty(combined, 'getCoalescedEvents', {value: () => [first, last]});
+      window.dispatchEvent(combined);
+      const pitch = (mode === 'duel' ? e.sim.renderSnapshot()[0].pitch : actor.pitch) / degree;
+      actor.pitch = prior;
+      if (mode === 'duel') actor.command.pitchDelta = 0;
+      return pitch;
+    }, mode);
+    expect(reversedPitch).toBeCloseTo(87.9, 8);
     await page.evaluate(mode => {
       const e = (window as any).timingEngine;
       cancelAnimationFrame(e.frame);

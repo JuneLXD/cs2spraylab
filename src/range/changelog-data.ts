@@ -531,6 +531,10 @@ export const latestChanges = {
       'It replaces the old 2 mm wobble. The port reproduces CS2\'s own code exactly on 1,184 test frames, including slower, smaller bob while scoped.',
       'The camera, crosshair and bullets are unchanged; only the weapon model moves. Glock and FAMAS burst-mode weapon motion and turning sway are not ported yet.',
     ]},
+    {id: 'mouse-motion', title: 'Fast mouse movement', items: [
+      'Range and Duel use the individual mouse movements a browser supplies in a single update. A quick change of direction keeps its timing and your directional sensitivity.',
+      'In Duel, reversing at the upper or lower look limit now moves the view on the first count, even before the next simulation tick.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

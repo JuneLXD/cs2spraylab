@@ -21,6 +21,7 @@ import { dynamicCrosshairGap } from './crosshair-spread';
 import { RangeAudio } from './audio';
 import { requestRawLock } from './input';
 import {InputClock, inputTimestamp} from './input-clock';
+import {readMouseMotion} from './mouse-look';
 import { createGameRenderer } from './render-context';
 import { VIEWMODEL_FOV, VIEWMODEL_OFFSET, viewmodelFov, viewmodelOffset, viewmodelViewport, viewmodelAspect } from './viewmodel';
 import { GUIDE_COLORS, SprayDemonstration } from './spray-demonstration';
@@ -1086,11 +1087,15 @@ export class RangeEngine {
         if (!document.pointerLockElement) capture(e.pointerId);
       }
     }) as EventListener);
+    const moveMouse = (x: number, y: number, timestamp: number) => {
+      this.syncInput(timestamp);
+      this.sim.aim(x, y);
+    };
     listen(window, 'pointermove', ((e: PointerEvent) => {
       if (!this.sim.active) return;
-      this.syncInput(e.timeStamp);
-      if (document.pointerLockElement === canvas && e.pointerType === 'mouse') this.sim.aim(e.movementX, e.movementY);
+      if (document.pointerLockElement === canvas && e.pointerType === 'mouse') readMouseMotion(e, moveMouse);
       else if (e.pointerId === pointer) {
+        this.syncInput(e.timeStamp);
         this.sim.aim(e.clientX - lastX, e.clientY - lastY, e.pointerType !== 'mouse');
         lastX = e.clientX; lastY = e.clientY;
       }

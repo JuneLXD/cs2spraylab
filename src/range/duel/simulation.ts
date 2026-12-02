@@ -68,6 +68,8 @@ type CombatActor = ActorKinematics & TaggingState & {
 type PendingHit = {victim: CombatActor; weapon: Equipment; direction: Vec; event: Extract<DuelEvent, {kind: 'hit'}>};
 export type DroppedWeapon = {id: number; equipment: Weapon; ammo: number; reserve?:number; position: Vec; picked: boolean};
 
+const limitPitchDelta = (pitch: number, delta: number) => Math.max(-89 * DEG - pitch, Math.min(89 * DEG - pitch, delta));
+
 const makeActor = (id: number, side: CombatActor['side'], x: number, z: number, weapon: Equipment,
   health: number, armored: boolean, seed: number): CombatActor => ({
   id, generation: 1, side,
@@ -335,13 +337,25 @@ export class DuelSimulation {
     this.applyCommand(actorId,patch);
   }
 
+  /** The local view includes unconsumed mouse counts between simulation steps.
+   * Discard overshoot at each pitch limit so reversing direction turns immediately. */
+  lookPlayer(yaw: number, pitch: number) {
+    const actor = this.actors[0];
+    if (!actor.alive) return 0;
+    const command = actor.command, before = command.pitchDelta;
+    command.yawDelta += yaw;
+    command.pitchDelta = limitPitchDelta(actor.pitch, before + pitch);
+    return command.pitchDelta - before;
+  }
+
   private applyCommand(actorId: number,patch: Partial<ActorCommand>) {
     const actor=this.actors[actorId];
     if(!actor?.alive)return;
+    const pitchDelta = actor.command.pitchDelta + (patch.pitchDelta ?? 0);
     actor.command = {
       ...actor.command, ...patch,
       yawDelta: actor.command.yawDelta + (patch.yawDelta ?? 0),
-      pitchDelta: actor.command.pitchDelta + (patch.pitchDelta ?? 0),
+      pitchDelta: actorId === 0 ? limitPitchDelta(actor.pitch, pitchDelta) : pitchDelta,
       firePressed: actor.command.firePressed || patch.firePressed === true,
       reloadPressed: actor.command.reloadPressed || patch.reloadPressed === true,
       secondaryPressed: actor.command.secondaryPressed || patch.secondaryPressed === true,

@@ -133,6 +133,19 @@ describe('aim report flicks', () => {
 });
 
 describe('aim report movement at the shot', () => {
+  it('retains six seconds at 8 kHz and uses the exact 30 ms window, including tied timestamps', () => {
+    const {recorder, player} = new Rig();
+    for (let i = 1; i <= 64000; i++) {
+      recorder.look(i / 8000, .001, 0);
+      if (i % 64 === 0) recorder.frame(i / 8000, player, []);
+    }
+    const crossing = (t: number) => recorder.shots[recorder.shot(t, player, 'ak47')].cross;
+    expect(crossing(1)).toBe(0);
+    expect(crossing(4)).toBeCloseTo(8, 8);
+    recorder.segment();
+    recorder.look(.04, 1, 0); recorder.look(.02, 2, 0); recorder.look(.04, 3, 0);
+    expect(crossing(.04)).toBeCloseTo(6 / .03);
+  });
   /** Strafing right at full speed, then a stop from `at`: `counter` taps the opposite key for 80 ms. */
   const strafe = (counter: boolean, stopAt: number, shotAt: number) => {
     const rig = new Rig();

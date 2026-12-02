@@ -62,7 +62,7 @@ const STOP_WINDOW = .6, LOST = .5, HISTORY = 6, LONGEST = 4, CLICK_WINDOW = .03,
 /** A shot belongs to the nearest target within 4 degrees of the crosshair (or three of its radii); a click with the target crossing
  * the crosshair faster than 30 degrees per second was still moving; the smallest on-target zone. */
 const REACH = 4, MOVING_CLICK = 30, ZONE = .15;
-const MAX_EVENTS = 6000;
+const MAX_EVENTS = HISTORY * 8000;
 /** Flick sizes the report compares (degrees). */
 export const AIM_SIZES: readonly {label: string; min: number; max: number}[] = [{label: 'Under 5°', min: 0, max: 5}, {label: '5–12°', min: 5, max: 12},
   {label: '12–25°', min: 12, max: 25}, {label: 'Over 25°', min: 25, max: Infinity}];
@@ -130,6 +130,7 @@ export class AimRecorder {
   calibrated = 0;
   private tracks = new Map<string, AimTrack>();
   private events: LookEvent[] = [];
+  private eventStart = 0;
   private moves: Move[] = [];
   private pending: AimShot[] = [];
   private lastFrame?: number;
@@ -148,8 +149,35 @@ export class AimRecorder {
    * without your direction profile, for Direction Calibration; touch input has none. */
   look(t: number, x: number, y: number, mouse?: AimMouse) {
     if (!x && !y && !mouse?.x && !mouse?.y) return;
-    this.events.push({t, bx: mouse?.x ?? x, by: mouse?.y ?? y, ox: x, oy: y, c: mouse ? CONDITIONS.indexOf(mouse.condition) : -1});
-    if (this.events.length > MAX_EVENTS) this.events.splice(0, this.events.length - MAX_EVENTS);
+    const event = {t, bx: mouse?.x ?? x, by: mouse?.y ?? y, ox: x, oy: y, c: mouse ? CONDITIONS.indexOf(mouse.condition) : -1};
+    if (this.events.length > this.eventStart && t < this.events[this.events.length - 1].t)
+      this.events.splice(this.eventIndex(t, true), 0, event);
+    else this.events.push(event);
+    if (this.events.length - this.eventStart > MAX_EVENTS) this.dropEvents(this.events.length - MAX_EVENTS);
+  }
+  /** First retained sample at or after t, or strictly after it for an exclusive bound. */
+  private eventIndex(t: number, after = false) {
+    let lo = this.eventStart, hi = this.events.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1, time = this.events[mid].t;
+      if (time < t || (after && time === t)) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  private dropEvents(first: number) {
+    this.eventStart = first;
+    // Compact in batches so a high-polling mouse never shifts the history on every move.
+    if (first >= 4096 || (first > 0 && first === this.events.length)) {
+      this.events = this.events.slice(first); this.eventStart = 0;
+    }
+  }
+  private mouseMoved(from: number, to: number) {
+    let x = 0, y = 0;
+    for (let i = this.eventIndex(from, true); i < this.events.length && this.events[i].t <= to; i++) {
+      x += this.events[i].ox; y += this.events[i].oy;
+    }
+    return {x, y};
   }
   /** Whether the blind A/B test has your profile on for the current block of DIRECTION_TEST_BLOCK test flicks. */
   get testOn() {
@@ -190,9 +218,9 @@ export class AimRecorder {
       if (contact && offset.on && track.firstHitAt === undefined && !track.persistent) this.firstHit(track, t, true, false);
     }
     for (const track of [...this.tracks.values()]) if (t - track.seenAt > LOST) this.close(track);
-    let old = 0;
+    let old = this.eventStart;
     while (old < this.events.length && this.events[old].t < t - HISTORY) old++;
-    if (old) this.events.splice(0, old);
+    if (old !== this.eventStart) this.dropEvents(old);
   }
   /** A shot you fired now (bullets and the Zeus; not the knife). `n`: its place in this trigger press, 0 for the first. Returns
    * its index for `hit`. */
@@ -243,7 +271,7 @@ export class AimRecorder {
   /** The simulation's clock starts over (a new duel round): open targets end and the histories go; the session's shots stay. */
   segment() {
     for (const track of [...this.tracks.values()]) this.close(track);
-    this.events = []; this.moves = []; this.pending = []; this.unsettled = []; this.lastFrame = undefined;
+    this.events = []; this.eventStart = 0; this.moves = []; this.pending = []; this.unsettled = []; this.lastFrame = undefined;
   }
   /** A new session; calibration flicks not yet collected stay for `drainCalibration`. */
   restart() {
@@ -281,15 +309,10 @@ export class AimRecorder {
     const sample = samples[i];
     if (!sample) return {x: 0, y: 0, on: false};
     if (sample.t > time + 1e-9) return {x: sample.x, y: sample.y, on: sample.on};
-    const moved = (from: number, to: number) => {
-      let x = 0, y = 0;
-      for (const event of this.events) if (event.t > from + 1e-9 && event.t <= to + 1e-9) {x += event.ox; y += event.oy;}
-      return {x, y};
-    };
-    const mouse = moved(sample.t, time), next = samples[i + 1];
+    const mouse = this.mouseMoved(sample.t + 1e-9, time + 1e-9), next = samples[i + 1];
     let x = sample.x - mouse.x, y = sample.y - mouse.y;
     if (next && next.t > sample.t) {
-      const between = moved(sample.t, next.t), share = (time - sample.t) / (next.t - sample.t);
+      const between = this.mouseMoved(sample.t + 1e-9, next.t + 1e-9), share = (time - sample.t) / (next.t - sample.t);
       x += share * (next.x - sample.x + between.x); y += share * (next.y - sample.y + between.y);
     }
     return {x, y, on: sample.on};
@@ -302,8 +325,7 @@ export class AimRecorder {
     return Math.hypot(now.x - before.x, now.y - before.y) / (t - from);
   }
   private crosshairSpeed(t: number) {
-    let x = 0, y = 0;
-    for (const event of this.events) if (event.t > t - CLICK_WINDOW && event.t <= t + 1e-9) {x += event.ox; y += event.oy;}
+    const {x, y} = this.mouseMoved(t - CLICK_WINDOW, t + 1e-9);
     return Math.hypot(x, y) / CLICK_WINDOW;
   }
   /** Your last shot or kill on anything but `key` before `end`. */
@@ -337,7 +359,7 @@ export class AimRecorder {
     const result = (valid: boolean, reason?: string, peak = 0): AimFlick => ({valid, ...(reason ? {reason} : {}), fresh, timed, amp: needed, heading: heading(begin.x, begin.y),
       zone: track.zone, peak, along: 0, angle: 0, error: 0, inside: false, before: 0, flick: 0, adjust: total, total, corrections: 0});
     if (needed <= Math.max(.5, track.zone)) return result(false, 'already on target');
-    const events = this.events.filter(event => event.t >= start - 1e-9 && event.t <= end + 1e-9);
+    const events = this.events.slice(this.eventIndex(start - 1e-9), this.eventIndex(end + 1e-9, true));
     const segment = segmentMovement(start, end, needed, events, fresh ? .08 : 0);
     if (!segment.valid) return result(false, segment.reason, segment.peak);
     // The landing error is where the target was when the first movement ended, so a target (or you) moving is accounted for.
@@ -366,8 +388,8 @@ export class AimRecorder {
     const onset = start + segment.reaction;
     if (this.unsettled.some(([from, to]) => from <= onset + 1e-9 && to >= onset - SETTLED_BEFORE)) return;
     let code = -1;
-    for (const event of this.events) {
-      if (event.t < start - 1e-9 || event.t > segment.stop + 1e-9) continue;
+    for (let i = this.eventIndex(start - 1e-9); i < this.events.length && this.events[i].t <= segment.stop + 1e-9; i++) {
+      const event = this.events[i];
       if (event.c < 0 || (code >= 0 && event.c !== code)) return;
       code = event.c;
     }

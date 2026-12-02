@@ -13,7 +13,7 @@ import {requestRawLock} from '../input';
 import {InputClock, inputTimestamp} from '../input-clock';
 import {createGameRenderer} from '../render-context';
 import {VERTICAL_FOV} from '../simulation';
-import {mouseLook} from '../mouse-look';
+import {mouseLook, readMouseMotion} from '../mouse-look';
 import {applyDirectionProfile} from '../aim-vector';
 import {activeDirectionProfile, directionCalibration, flickCondition} from '../direction-calibration';
 import {directionStore} from '../direction-store';
@@ -958,32 +958,32 @@ export class DuelEngine {
       }
       if (!document.pointerLockElement) canvas.setPointerCapture(event.pointerId);
     }) as EventListener);
-    // Capture look before the bind listener handles a chorded button edge on
-    // the same pointer event; a flick's final delta belongs to that click.
+    const moveLook = (dx: number, dy: number, timestamp: number, touch = false) => {
+      if (!dx && !dy) return;
+      this.syncInput(timestamp);
+      const player = this.sim.actors[0];
+      if (!player.alive) return;
+      const log = this.sim.aimLog, testOn = log?.testOn ?? false;
+      const profile = touch ? undefined : activeDirectionProfile(this.settings, testOn);
+      const [px, py] = profile ? applyDirectionProfile(dx, dy, profile, this.settings.directionStrength) : [dx, dy];
+      const look = mouseLook(px, py, this.settings, touch);
+      const at = this.sim.time + this.sim.accumulator;
+      const scale = player.weapon.actions.sensitivityAt(at, touch ? 1 : this.settings.keyboard.zoomSensitivity);
+      const pitch = this.sim.lookPlayer(look.yaw * scale, look.pitch * scale);
+      const right = -look.yaw * scale / DEG, down = -pitch / DEG;
+      const base = profile ? mouseLook(dx, dy, this.settings) : undefined;
+      log?.look(at, right, down, touch ? undefined : {
+        x: base ? -base.yaw * scale / DEG : right, y: base ? -base.pitch * scale / DEG : down,
+        condition: flickCondition(this.settings, testOn),
+      });
+    };
+    // Apply the last movement before the bind listener handles a button chord on this event.
     this.listen(window, 'pointermove', ((event: PointerEvent) => {
       if (this.sim.phase !== 'fighting' || this.paused) return;
-      this.syncInput(event.timeStamp);
-      let dx = 0, dy = 0;
-      if (document.pointerLockElement === canvas && event.pointerType === 'mouse') {
-        dx = event.movementX; dy = event.movementY;
-      } else if (this.pointer === event.pointerId) {
-        dx = event.clientX - this.pointerX; dy = event.clientY - this.pointerY;
+      if (document.pointerLockElement === canvas && event.pointerType === 'mouse') readMouseMotion(event, moveLook);
+      else if (this.pointer === event.pointerId) {
+        moveLook(event.clientX - this.pointerX, event.clientY - this.pointerY, event.timeStamp, event.pointerType !== 'mouse');
         this.pointerX = event.clientX; this.pointerY = event.clientY;
-      }
-      const actions = this.sim.actors[0].weapon.actions;
-      const mouse = event.pointerType === 'mouse', log = this.sim.aimLog, testOn = log?.testOn ?? false;
-      // Your direction profile (or the blind A/B test's choice) applies to the counts before the sensitivity, as Raw Accel's
-      // driver would.
-      const profile = mouse ? activeDirectionProfile(this.settings, testOn) : undefined;
-      const [px, py] = profile ? applyDirectionProfile(dx, dy, profile, this.settings.directionStrength) : [dx, dy];
-      const look = mouseLook(px, py, this.settings, !mouse);
-      const scale = actions.sensitivityAt(this.sim.time + this.sim.accumulator, mouse ? this.settings.keyboard.zoomSensitivity : 1);
-      if (px || py) {
-        this.sim.command(0, {yawDelta: look.yaw * scale, pitchDelta: look.pitch * scale});
-        // Direction Calibration also needs the movement the counts would have made without the profile.
-        const right = -look.yaw * scale / DEG, down = -look.pitch * scale / DEG, base = profile ? mouseLook(dx, dy, this.settings, false) : undefined;
-        log?.look(this.sim.time + this.sim.accumulator, right, down, mouse
-          ? {x: base ? -base.yaw * scale / DEG : right, y: base ? -base.pitch * scale / DEG : down, condition: flickCondition(this.settings, testOn)} : undefined);
       }
     }) as EventListener, {capture: true});
     this.listen(document, 'pointerup', ((event: PointerEvent) => {

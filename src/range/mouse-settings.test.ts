@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest';
 import {defaults, parseResolution, sanitizeSettings, viewAspect} from './config';
 import {applyConsoleCommand} from './console-settings';
 import {importCs2Config, exportCfg} from './keybinds/cs2-import';
-import {mouseLook} from './mouse-look';
+import {mouseLook, readMouseMotion} from './mouse-look';
 import {Simulation} from './simulation';
 import {mouseCompensation} from './spray-demonstration';
 
@@ -10,6 +10,29 @@ const metrics = {screenHeight: 1440, cssHeight: 1080};
 const video = (width: string, height: string) => ({name: 'cs2_video.txt', text: `"video.cfg" { "setting.defaultres" "${width}" "setting.defaultresheight" "${height}" }`});
 const config = (text: string) => ({name: 'autoexec.cfg', text});
 const degrees = (radians: number) => radians * 180 / Math.PI;
+
+describe('locked mouse movement', () => {
+  const packet = (movementX: number, movementY: number, timeStamp: number) => ({movementX, movementY, timeStamp}) as PointerEvent;
+  function delivered(event: PointerEvent) {
+    const values: number[][] = [];
+    readMouseMotion(event, (x, y, t) => values.push([x, y, t]));
+    return values;
+  }
+  it('keeps a reversal even when the delivered movement sums to zero', () => {
+    const event = packet(0, 0, 12);
+    event.getCoalescedEvents = () => [packet(4, -5, 10), packet(0, 0, 11), packet(-4, 5, 12)];
+    expect(delivered(event)).toEqual([[4, -5, 10], [-4, 5, 12]]);
+  });
+  it('uses the parent once when packets are absent, empty or inconsistent with locked counts', () => {
+    const event = packet(11, -3, 25);
+    expect(delivered(event)).toEqual([[11, -3, 25]]);
+    event.getCoalescedEvents = () => [];
+    expect(delivered(event)).toEqual([[11, -3, 25]]);
+    event.getCoalescedEvents = () => [packet(3, -1, 24), packet(3, -1, 25)];
+    expect(delivered(event)).toEqual([[11, -3, 25]]);
+    expect(delivered(packet(0, 0, 26))).toEqual([]);
+  });
+});
 
 describe('CS2 aiming settings', () => {
   it.each([['1920', '1080', 16/9], ['1920', '1440', 4/3], ['1600', '1200', 4/3]])('imports %sx%s and preserves it through saved settings', (width, height, aspect) => {
