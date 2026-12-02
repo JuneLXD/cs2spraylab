@@ -38,7 +38,7 @@ import {fullyOccluded} from './visibility';
 import {muzzleAnchor, viewMuzzleToWorld} from './tracers';
 import type {SpatialSound} from '../spatial-audio';
 import {applyViewmodelRecoil, recoilView} from '../view-recoil';
-import {ViewmodelMotion} from '../viewmodel-motion';
+import {ViewmodelMotion, burstMotion} from '../viewmodel-motion';
 import {followCrosshairDirection, followCrosshairOffset} from '../crosshair-follow';
 import {RoundFlow, deathView, deathFeet} from './round-flow';
 import {type Equipment, type Slot} from '../equipment';
@@ -1473,7 +1473,7 @@ export class DuelEngine {
     if (player.alive) this.viewMotion.apply(this.viewRoot, view, player.grounded ?? player.feet === 0, {
       velocity: {x: player.velocity.x, y: player.verticalVelocity ?? 0, z: player.velocity.z}, bodyYaw: player.yaw,
       maxSpeed: viewWeapon.actions.stats.speed, dt: this.paused ? 0 : dt, zoomed: viewWeapon.actions.zoom > 0,
-      eye: {pitch: player.pitch, yaw: player.yaw}, time: this.sim.time});
+      eye: {pitch: player.pitch, yaw: player.yaw}, time: this.sim.time, burst: burstMotion(viewWeapon.actions, this.sim.time)});
     else applyViewmodelRecoil(this.viewRoot.quaternion, view);
     if (modelKick && player.equipment !== 'knife') this.viewRoot.rotation.x += modelKick * .035;
     this.audio.updateListener(this.camera.position, view.yaw, view.pitch);

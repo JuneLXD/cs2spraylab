@@ -12,6 +12,8 @@ export const REVOLVER_WINDUP = 13 / 64;
 export class WeaponActions {
   zoom = 0;
   burst = false;
+  /** m_flLastBurstModeChangeTime: drives the HUD weapon's mode-switch motion. */
+  burstChangedAt = -Infinity;
   alternateFire = false;
   readyAt = 0;
   secondaryReadyAt = 0;
@@ -100,7 +102,7 @@ export class WeaponActions {
       return true;
     }
     if (data.hasBurst) {
-      this.burst = !this.burst;
+      this.burst = !this.burst; this.burstChangedAt = time;
       if (this.id === 'glock') this.secondaryReadyAt = time + .3;
       else this.readyAt = time + .3;
       return true;

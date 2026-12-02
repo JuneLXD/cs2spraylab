@@ -1,6 +1,7 @@
 import {Euler, Quaternion, Vector3} from 'three';
 import {DEG, UNIT} from './actor-physics';
 import {applyViewmodelRecoil, type recoilView} from './view-recoil';
+import {gameData} from './config';
 
 const f = Math.fround;
 const AIR_STEP = f(.1), AIR_PITCH = f(.2), AIR_DROP = f(.4), PITCH_LIMIT = f(89.999);
@@ -55,6 +56,8 @@ export type BobFrame = {
   dt: number;
   /** Scoped weapon at a zoom level above 0: slower, smaller bob. */
   zoomed: boolean;
+  /** Burst weapons (m_bHasBurstMode): current mode and seconds since it last changed. */
+  burst?: {on: boolean; sinceChange: number};
 };
 
 const sincos = (degrees: number) => {
@@ -87,12 +90,15 @@ function bodyLocal(v: SourceVector, bodyYaw: number): SourceVector {
 }
 
 const toward = (value: number, target: number, alpha: number) => f(f(f(target - value) * alpha) + value);
+/** libclient 0x23b5810: (1 - cos(pi x)) / 2. */
+const ease = (x: number) => f(f(1 - f(Math.cos(f(x * PI)))) * f(.5));
+const BURST_KICK = f(.3), BURST_PEAK = f(.15), BURST_RATE = f(4), BURST_DROP = f(.2);
 
 /**
  * Native HUD weapon motion (client 2000930, 0x1fa68cb..0x1fa6f9c): the air
  * state, then velocity bob. It advances once per displayed HUD update and
  * changes the model's origin and angles only; the camera is untouched.
- * Look sway follows the bob. Not ported: the burst-weapon (Glock/FAMAS) mode-switch offset.
+ * Burst weapons add their mode-switch motion before the bob; look sway follows it.
  */
 export class ViewmodelMotion implements BobState {
   air = 0;
@@ -101,6 +107,7 @@ export class ViewmodelMotion implements BobState {
   bob: SourceVector = [0, 0, 0];
   sway: SourceVector = [0, 0, 0];
   swayTime = 0;
+  burstState = 0;
   private clock = 0;
   readonly history = new LookHistory();
   private readonly euler = new Euler(0, 0, 0, 'YXZ');
@@ -113,7 +120,7 @@ export class ViewmodelMotion implements BobState {
 
   reset() {
     this.air = 0; this.cycle = 0; this.smooth = [0, 0, 0, 0]; this.bob = [0, 0, 0];
-    this.sway = [0, 0, 0]; this.swayTime = 0; this.clock = 0; this.history.reset();
+    this.sway = [0, 0, 0]; this.swayTime = 0; this.burstState = 0; this.clock = 0; this.history.reset();
   }
 
   /** One native update. Returns the Source origin offset and the model's Source angles. */
@@ -124,6 +131,18 @@ export class ViewmodelMotion implements BobState {
     this.air = gap > AIR_STEP ? f(this.air + AIR_STEP) : gap < -AIR_STEP ? f(this.air - AIR_STEP) : target;
     pitch = f(pitch - f(this.air * AIR_PITCH));
     origin[2] = f(origin[2] - f(AIR_DROP * this.air));
+    if (frame?.burst) {
+      // Burst weapons (0x1fa7620..): a 0.3 s pitch/roll hump after switching mode
+      // (right-handed model), and a 0.2 unit drop eased in while burst mode is on.
+      const since = f(frame.burst.sinceChange);
+      if (since > 0 && BURST_KICK > since) {
+        const kick = ease(f(1 - f(f(Math.abs(f(since - BURST_PEAK))) / BURST_PEAK)));
+        roll = f(-kick + roll); pitch = f(kick + pitch);
+      }
+      const stepSize = f(BURST_RATE * f(frame.dt)), target = frame.burst.on ? 1 : 0, gap = f(target - this.burstState);
+      this.burstState = gap > stepSize ? f(stepSize + this.burstState) : -stepSize > gap ? f(this.burstState - stepSize) : target;
+      origin[2] = f(origin[2] - f(ease(this.burstState) * BURST_DROP));
+    }
     if (frame) {
       const dt = f(frame.dt);
       let alpha = f(dt / ALPHA_TIME);
@@ -190,14 +209,14 @@ export class ViewmodelMotion implements BobState {
   apply(model: {position: Vector3; quaternion: Quaternion}, view: ReturnType<typeof recoilView>, grounded: boolean,
     frame?: {velocity: {x: number; y: number; z: number}; bodyYaw: number; maxSpeed: number; dt: number; zoomed: boolean;
       /** Eye angles (trainer radians) and simulation time for the 64 Hz look history. */
-      eye?: {pitch: number; yaw: number}; time?: number}) {
+      eye?: {pitch: number; yaw: number}; time?: number; burst?: {on: boolean; sinceChange: number}}) {
     const base: SourceAngles = [-view.pitch / DEG, view.yaw / DEG, -view.roll / DEG];
     let look: LookFrame | undefined;
     if (frame?.eye && frame.time !== undefined) {
       this.clock += Math.max(0, frame.dt);
       look = {rate: this.history.sample(frame.time, -frame.eye.pitch / DEG, frame.eye.yaw / DEG), now: this.clock};
     }
-    const {origin, angles} = this.step(base, grounded, frame && {maxSpeed: frame.maxSpeed, dt: frame.dt, zoomed: frame.zoomed,
+    const {origin, angles} = this.step(base, grounded, frame && {maxSpeed: frame.maxSpeed, dt: frame.dt, zoomed: frame.zoomed, burst: frame.burst,
       bodyYaw: frame.bodyYaw / DEG, velocity: [-frame.velocity.z / UNIT, -frame.velocity.x / UNIT, frame.velocity.y / UNIT]}, look);
     // Yaw and roll as deltas, so wrapping never turns the model a full circle.
     const yawDelta = ((angles[1] - base[1] + 540) % 360) - 180;
@@ -206,4 +225,10 @@ export class ViewmodelMotion implements BobState {
     this.offset.set(-origin[1], origin[2], -origin[0]).multiplyScalar(UNIT).applyQuaternion(this.inverseCamera);
     model.position.add(this.offset);
   }
+}
+
+/** Burst-mode input for weapons whose vdata has m_bHasBurstMode (Glock, FAMAS). */
+export function burstMotion(actions: {id: string; burst: boolean; burstChangedAt: number}, time: number) {
+  if (actions.id === 'knife' || !gameData.weapons[actions.id as keyof typeof gameData.weapons]?.hasBurst) return undefined;
+  return {on: actions.burst, sinceChange: f(f(time) - f(actions.burstChangedAt))};
 }

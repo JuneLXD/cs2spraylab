@@ -529,7 +529,7 @@ export const latestChanges = {
     {id: 'native-weapon-bob', title: 'Weapon bob while moving, ported from CS2', items: [
       'Your weapon now moves the way CS2\'s does while you walk, run, strafe and jump. It eases back and down as you speed up, swings with your stride and leans into strafes. It settles when you stop.',
       'It replaces the old 2 mm wobble. The port reproduces CS2\'s own code exactly on 1,184 test frames, including slower, smaller bob while scoped.',
-      'The camera, crosshair and bullets are unchanged; only the weapon model moves. Glock and FAMAS burst-mode weapon motion is not ported yet.',
+      'The camera, crosshair and bullets are unchanged; only the weapon model moves.',
     ]},
     {id: 'mouse-motion', title: 'Fast mouse movement', items: [
       'Range and Duel use the individual mouse movements a browser supplies in a single update. A quick change of direction keeps its timing and your directional sensitivity.',
@@ -543,7 +543,11 @@ export const latestChanges = {
     {id: 'native-look-sway', title: 'Weapon sway when you turn, ported from CS2', items: [
       'Your weapon now trails a little behind fast turns and flicks, then recentres, as in CS2. Only the weapon moves; your aim, crosshair and shots are exactly where they were.',
       'It follows CS2\'s own code: the turn rate over the last 1/16 s, smoothed, shifts the weapon. The port matches the game exactly on 570 test frames, including turning while running.',
-      'With bob and sway in place, burst-mode weapon motion for the Glock and FAMAS is the one part of CS2\'s weapon movement still not ported.',
+      'Together with the bob, this covers CS2\'s weapon movement while you move and turn.',
+    ]},
+    {id: 'native-burst-motion', title: 'Glock and FAMAS burst switch motion, ported from CS2', items: [
+      'Switching burst mode on the Glock or FAMAS now tips the weapon briefly, as in CS2, and holds it slightly lower while burst mode is on.',
+      'It matches CS2\'s own code exactly on 590 test frames, including switching while running. Shots, timing and accuracy are unchanged.',
     ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;

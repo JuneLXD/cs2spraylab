@@ -104,3 +104,29 @@ describe('native look sway (client 2000930)', () => {
     expect(Math.hypot(...flick.samples[flick.samples.length - 1].out.origin)).toBeLessThan(.01);
   });
 });
+
+import burstNative from '../../docs/evidence/viewmodel-burst-native.json';
+import {burstMotion} from './viewmodel-motion';
+
+type BurstRow = {case: string; maxSpeed: number; samples: {dt: number; now: number; burst: boolean; changeTime: number; velocity: SourceVector;
+  base: SourceAngles; out: {origin: SourceVector; angles: SourceAngles; burstState: number}}[]};
+
+describe('native burst-mode weapon motion (client 2000930)', () => {
+  for (const row of burstNative.rows as unknown as BurstRow[]) it(`replays every native frame: ${row.case}`, () => {
+    const motion = new ViewmodelMotion();
+    let worst = 0;
+    for (const sample of row.samples) {
+      const {origin, angles} = motion.step(sample.base, true, {velocity: sample.velocity, bodyYaw: sample.base[1], maxSpeed: row.maxSpeed,
+        dt: sample.dt, zoomed: false, burst: {on: sample.burst, sinceChange: Math.fround(sample.now - sample.changeTime)}}, {rate: [0, 0, 0], now: sample.now});
+      worst = Math.max(worst, ...origin.map((value, i) => Math.abs(value - sample.out.origin[i])),
+        ...angles.map((value, i) => Math.abs(wrap(value - sample.out.angles[i]))), Math.abs(motion.burstState - sample.out.burstState));
+    }
+    expect(worst).toBeLessThan(TOL);
+  });
+
+  it('applies only to burst weapons and measures time since the last switch', () => {
+    expect(burstMotion({id: 'ak47', burst: false, burstChangedAt: -Infinity}, 3)).toBeUndefined();
+    expect(burstMotion({id: 'glock', burst: true, burstChangedAt: 2.5}, 3)).toEqual({on: true, sinceChange: .5});
+    expect(burstMotion({id: 'famas', burst: false, burstChangedAt: -Infinity}, 3)!.sinceChange).toBe(Infinity);
+  });
+});

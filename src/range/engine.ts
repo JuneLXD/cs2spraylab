@@ -9,7 +9,7 @@ import {popFrameGeometry} from './pop-geometry';
 import {popRampGroundAt, popRampKeys} from './pop-ramp';
 import {popRampGeometry} from './pop-ramp-geometry';
 import {recoilView} from './view-recoil';
-import {ViewmodelMotion} from './viewmodel-motion';
+import {ViewmodelMotion, burstMotion} from './viewmodel-motion';
 import {followCrosshairDirection, followCrosshairOffset} from './crosshair-follow';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -1227,7 +1227,7 @@ export class RangeEngine {
     // CS2's HUD weapon motion: air state, velocity bob and look sway, once per displayed frame.
     this.viewMotion.apply(this.weaponRoot, view, this.sim.grounded, {velocity: {x: this.sim.velocity.x, y: this.sim.verticalVelocity, z: this.sim.velocity.z},
       bodyYaw: this.sim.yaw, maxSpeed: this.sim.actions.stats.speed, dt: this.sim.active ? dt : 0, zoomed: this.sim.actions.zoom > 0,
-      eye: {pitch: this.sim.pitch, yaw: this.sim.yaw}, time: this.sim.time});
+      eye: {pitch: this.sim.pitch, yaw: this.sim.yaw}, time: this.sim.time, burst: burstMotion(this.sim.actions, this.sim.time)});
     if (modelKick && this.sim.slot !== 3) this.weaponRoot.rotation.x += modelKick * .02;
     let crossTransform: string;
     if (this.sim.settings.follow) {
