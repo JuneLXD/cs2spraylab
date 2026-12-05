@@ -55,16 +55,15 @@ const keyCodes = new Map(Object.entries(codes).filter(([code]) => !code.startsWi
 export const keyFromCode = (code: string): string | undefined => codes[code];
 /** KeyboardEvent.code for a CS2 key, used for the Keyboard Lock API. */
 export const codeFromKey = (key: string): string | undefined => keyCodes.get(key);
-/** CS2 mouse button for MouseEvent.button (0 primary, 1 middle, 2 secondary, 3 back, 4 forward). */
-export const keyFromMouseButton = (button: number): string | undefined => ['MOUSE1', 'MOUSE3', 'MOUSE2', 'MOUSE4', 'MOUSE5'][button];
-/** PointerEvent.buttons bit for each CS2 mouse button. */
-export const mouseButtonBits = [[1, 'MOUSE1'], [2, 'MOUSE2'], [4, 'MOUSE3'], [8, 'MOUSE4'], [16, 'MOUSE5']] as const;
+export const mouseButtonKeys = ['MOUSE1', 'MOUSE3', 'MOUSE2', 'MOUSE4', 'MOUSE5'] as const;
+/** Logical browser button (primary, middle, secondary, back, forward), respecting the user's OS mapping. */
+export const keyFromMouseButton = (button: number): string | undefined => mouseButtonKeys[button];
 
 /** How CS2 writes a key name: uppercase, except punctuation. */
 export const displayKey = (key: string) => key.toUpperCase();
 
 const descriptions: Record<string, string> = {
-  MOUSE1: 'Left mouse button', MOUSE2: 'Right mouse button', MOUSE3: 'Middle mouse button',
+  MOUSE1: 'Primary mouse button', MOUSE2: 'Secondary mouse button', MOUSE3: 'Middle mouse button',
   MOUSE4: 'Mouse back button', MOUSE5: 'Mouse forward button', MWHEELUP: 'Mouse wheel up', MWHEELDOWN: 'Mouse wheel down',
   SEMICOLON: 'Semicolon', '<': 'ISO extra key beside left Shift', RSHIFT: 'Right Shift', RCTRL: 'Right Ctrl',
   RALT: 'Right Alt (AltGr)', LWIN: 'Left Windows key', RWIN: 'Right Windows key', APP: 'Menu key', KP_DEL: 'Numpad decimal',

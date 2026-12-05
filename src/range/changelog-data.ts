@@ -563,6 +563,9 @@ export const latestChanges = {
       'Aim Botz and Deathmatch on aim_redline now use the same fix as Ancient: shots past corners fly clear instead of hitting an invisible edge, and a wall counts as one thickness.',
       'Also corrected a fault in Ancient\'s new bullet surfaces that could have put a few stray triangles in the wrong place.',
     ]},
+    {id: 'swapped-mouse-buttons', title: 'Swapped mouse buttons', items: [
+      'Holding your primary mouse button keeps automatic fire going while you aim, including when you swap the buttons in Windows.',
+    ]},
   ] satisfies readonly ChangelogSection[],
 } as const satisfies ChangelogRelease;
 

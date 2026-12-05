@@ -1,4 +1,4 @@
-import {keyFromCode, mouseButtonBits} from './keys';
+import {keyFromCode, keyFromMouseButton, mouseButtonKeys} from './keys';
 import type {BindRuntime} from './runtime';
 
 type Listen = (target: EventTarget, type: string, listener: EventListener, options?: AddEventListenerOptions) => void;
@@ -17,9 +17,8 @@ const typing = (target: EventTarget | null) => target instanceof HTMLElement && 
 
 /**
  * Sends keyboard keys, mouse buttons and wheel notches through the CS2 bind
- * table. Mouse buttons are read from PointerEvent.buttons so chorded presses
- * (holding Mouse 1, then pressing Mouse 2) register; a click that starts or
- * resumes a session is never also a shot. Esc stays with the engines.
+ * table. A click that starts or resumes a session is never also a shot.
+ * Esc stays with the engines.
  */
 export function attachBindInput({canvas, runtime, active, listen, beforeInput, afterInput}: BindInputOptions) {
   const dispatch = (event: Event, action: () => void) => {
@@ -41,25 +40,40 @@ export function attachBindInput({canvas, runtime, active, listen, beforeInput, a
     if (key && runtime.isPressed(key)) dispatch(e, () => {if (runtime.keyUp(key)) e.preventDefault();});
   }) as EventListener);
 
-  let buttons = 0;
-  const sync = (event: Event) => {
-    const e = event as PointerEvent;
-    if (e.pointerType !== 'mouse') return;
-    const live = active() && owned(e.target);
-    if (e.buttons === buttons) return;
-    dispatch(e, () => {
-      for (const [bit, key] of mouseButtonBits) {
-        const down = (e.buttons & bit) !== 0, was = (buttons & bit) !== 0;
-        if (down && !was) {buttons |= bit; if (live) runtime.keyDown(key);}
-        else if (!down && was) {buttons &= ~bit; runtime.keyUp(key);}
-      }
-    });
+  const mouseButton = (e: MouseEvent, down: boolean) => {
+    const key = keyFromMouseButton(e.button);
+    if (!key) return;
+    if (down) {
+      if (active() && owned(e.target) && runtime.binding(key) !== undefined && !runtime.isPressed(key))
+        dispatch(e, () => runtime.keyDown(key));
+    } else if (runtime.isPressed(key)) dispatch(e, () => runtime.keyUp(key));
   };
-  // Window capture runs before the engines' own pointerdown, which may start the session.
-  for (const type of ['pointerdown', 'pointermove', 'pointerup']) listen(window, type, sync, {capture: true});
-  // Keep browser defaults off trainer buttons: back/forward navigation and middle-click autoscroll.
-  const block = (event: Event) => {const e = event as MouseEvent; if (e.button > 0 && active() && owned(e.target)) e.preventDefault();};
-  for (const type of ['mousedown', 'mouseup', 'auxclick']) listen(window, type, block, {capture: true});
+
+  // Handle the first down and final up immediately, before a canvas click can start play.
+  // Windows raw movement can report physical button masks even when the OS swaps buttons.
+  // A chord change arrives as a pointermove followed by the actual mousedown or mouseup.
+  let mouseChord = false;
+  const pointer = (event: Event) => {
+    const e = event as PointerEvent;
+    mouseChord = e.type === 'pointermove' && e.button >= 0 && e.pointerType === 'mouse';
+    if (e.type === 'pointermove' || e.pointerType !== 'mouse') return;
+    if (e.type === 'pointerdown') mouseButton(e, true);
+    else if (mouseButtonKeys.some(key => runtime.isPressed(key))) {
+      // The last up or a cancellation ends the whole mouse chord, even if an intermediate up was lost.
+      dispatch(e, () => {for (const key of mouseButtonKeys) runtime.keyUp(key);});
+    }
+  };
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) listen(window, type, pointer, {capture: true});
+  const mouse = (event: Event) => {
+    const e = event as MouseEvent;
+    if (mouseChord && e.type !== 'auxclick') {
+      mouseChord = false;
+      mouseButton(e, e.type === 'mousedown');
+    }
+    // Prevent back/forward navigation and middle-click autoscroll during play.
+    if (e.button > 0 && active() && owned(e.target)) e.preventDefault();
+  };
+  for (const type of ['mousedown', 'mouseup', 'auxclick']) listen(window, type, mouse, {capture: true});
 
   let wheel = 0, wheelAt = -Infinity;
   listen(canvas, 'wheel', (event => {
@@ -78,6 +92,6 @@ export function attachBindInput({canvas, runtime, active, listen, beforeInput, a
 
   return {
     /** Forget button state after a pause or focus loss; the runtime releases separately. */
-    reset() {buttons = 0; wheel = 0;},
+    reset() {mouseChord = false; wheel = 0;},
   };
 }
